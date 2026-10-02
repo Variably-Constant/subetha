@@ -1,17 +1,16 @@
 //! `UmbraPointer<T>` - generic content-prefixed pointer.
 //!
-//! 16-byte slot. Actual `#[repr(C, align(16))]` layout is:
-//! `target: *const T` at offset 0..8, `prefix: u32` at offset 8..12,
-//! `_pad: u32` at offset 12..16. The prefix is 4 bytes derived from
-//! the target's content (the first 4 bytes of its `Marshal` encoding,
-//! a 4-byte hash, or a prefix the caller supplies).
+//! 16-byte slot, `#[repr(C, align(16))]`: `target: *const T` at offset
+//! 0..8, `prefix: u32` at offset 8..12, `_pad: u32` at offset 12..16.
+//! The prefix is 4 bytes derived from the target's content (the first
+//! 4 bytes of its `Marshal` encoding, a 4-byte hash, or a prefix the
+//! caller supplies).
 //!
-//! The architectural win: equality / lookup operations check the
-//! 4-byte prefix in-register before dereferencing `target`. For
-//! workloads where most comparisons fail (HashMap bucket-chain
-//! walks, dedup scans, RDF subject lookups), the prefix short-
-//! circuits the dereference, eliminating the cache miss on the
-//! pointed-to object.
+//! Equality and lookup operations check the 4-byte prefix in-register
+//! before dereferencing `target`. For workloads where most comparisons
+//! fail (HashMap bucket-chain walks, dedup scans, RDF subject lookups),
+//! the prefix short-circuits the dereference, eliminating the cache
+//! miss on the pointed-to object.
 //!
 //! Callers choose what the prefix means per content type, such as the
 //! first 4 bytes of a string's UTF-8 bytes, through
@@ -316,8 +315,8 @@ mod tests {
 
     #[test]
     fn dedup_scan_via_prefix() {
-        // Realistic workload: scan an array of UmbraOwners, count
-        // distinct prefixes. No dereference required.
+        // Scan an array of UmbraOwners and count distinct prefixes. No
+        // dereference required.
         let owners: Vec<_> = (0..100u32)
             .map(UmbraPointer::with_content_prefix)
             .collect();

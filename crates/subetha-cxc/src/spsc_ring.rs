@@ -226,6 +226,43 @@ impl SpscRingCore {
         })
     }
 
+    /// The first of the header's magic, capacity and slot size that
+    /// differs from a ring of `capacity` slots.
+    fn header_matches(header: &SpscHeader, capacity: usize) -> Result<(), RingError> {
+        crate::layout::Mismatch::first(&[
+            ("magic", header.magic, SPSC_MAGIC),
+            ("capacity", header.capacity, capacity as u64),
+            ("slot size", header.slot_size, SPSC_SLOT_SIZE as u64),
+        ])
+        .map_err(RingError::LayoutMismatch)
+    }
+
+    /// A backing of `len` bytes, refused when it is shorter than `wanted`.
+    fn long_enough(len: usize, wanted: usize) -> Result<(), RingError> {
+        if len < wanted {
+            return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len as u64,
+                wanted as u64,
+            )));
+        }
+        Ok(())
+    }
+
+    /// A region base, refused when it is not aligned to [`REGION_ALIGN`];
+    /// the refusal names the alignment the address has.
+    fn aligned(ptr: *const u8) -> Result<(), RingError> {
+        let address = ptr as usize;
+        if address.is_multiple_of(REGION_ALIGN) {
+            return Ok(());
+        }
+        Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+            "alignment",
+            1u64 << address.trailing_zeros(),
+            REGION_ALIGN as u64,
+        )))
+    }
+
     /// File-backed ring; cross-process visibility via the OS page cache.
     /// Obtains the ring at `path`: initializes an empty one if the path
     /// does not yet exist and attaches to it if it does. Attaching
@@ -240,16 +277,12 @@ impl SpscRingCore {
             path.as_ref(),
             total,
             |ptr| unsafe { init_spsc_layout_raw(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const SpscHeader)).magic == SPSC_MAGIC },
+            |ptr| unsafe { (*(ptr as *const SpscHeader)).magic },
+            SPSC_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         let header = unsafe { &*(mmap.as_ptr() as *const SpscHeader) };
-        if header.magic != SPSC_MAGIC
-            || header.capacity != capacity as u64
-            || header.slot_size != SPSC_SLOT_SIZE as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::header_matches(header, capacity)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
             _backing: SpscBacking::File(file, mmap),
@@ -281,17 +314,10 @@ impl SpscRingCore {
         let file = crate::region_file::open_existing(path.as_ref())?;
         let total = spsc_ring_file_size(expected_capacity);
         let actual_len = file.metadata()?.len();
-        if (actual_len as usize) < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::long_enough(actual_len as usize, total)?;
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let header = unsafe { &*(mmap.as_ptr() as *const SpscHeader) };
-        if header.magic != SPSC_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != SPSC_SLOT_SIZE as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::header_matches(header, expected_capacity)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
             _backing: SpscBacking::File(file, mmap),
@@ -311,9 +337,7 @@ impl SpscRingCore {
         assert!(capacity.is_power_of_two() && capacity >= 2,
                 "capacity must be pow2 >= 2");
         let total = spsc_ring_file_size(capacity);
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::long_enough(shm.len(), total)?;
         // Initialize the layout in the shared region.
         let slice = shm.as_mut_slice();
         let raw_ptr = slice.as_mut_ptr();
@@ -327,57 +351,63 @@ impl SpscRingCore {
     }
 
     /// Lay a ring out in a named shared-memory region that several handles
-    /// may reach at once, or attach to the layout another handle has made
-    /// or is making. The `magic: 0 -> in progress` swap decides which
-    /// handle lays it out, and the others wait for the magic; a region
-    /// already laid out is attached as it stands, queued items and cursors
-    /// in place. A layout that never finishes, such as one a process died
-    /// during, is refused after [`INIT_WAIT`](crate::mmf_attach::INIT_WAIT),
-    /// the bound a file-backed ring's attach gives its builder.
+    /// may reach at once, or attach to the layout another handle made.
+    /// Every handle makes the same swaps from zero, the capacity, the slot
+    /// size and then the magic, and none waits on another: the slots and
+    /// cursors of a fresh region already read empty, and the first swap of
+    /// the magic publishes the ring. A region already laid out is attached
+    /// as it stands, queued items and cursors in place, and a layout a
+    /// handle left unfinished, such as one a process died during, is
+    /// finished by the next.
     pub(crate) fn create_or_open_from_shm(
         mut shm: crate::shm_file::ShmFile,
         capacity: usize,
     ) -> Result<Self, RingError> {
-        const IN_PROGRESS: u64 = 1;
         assert!(capacity.is_power_of_two() && capacity >= 2,
                 "capacity must be pow2 >= 2");
         let total = spsc_ring_file_size(capacity);
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::long_enough(shm.len(), total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
-        // SAFETY: the mapping holds `total` bytes, the header's first word
-        // is the magic, and the header is 64-byte aligned.
-        let magic = unsafe { &*(raw_ptr as *const AtomicU64) };
-        if magic
-            .compare_exchange(0, IN_PROGRESS, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // SAFETY: this handle won the swap, so no other writes the
-            // layout; the magic word itself is left to the store below.
-            unsafe {
-                std::ptr::write_bytes(raw_ptr.add(size_of::<u64>()), 0, total - size_of::<u64>());
-                let header = raw_ptr as *mut SpscHeader;
-                (*header).capacity = capacity as u64;
-                (*header).slot_size = SPSC_SLOT_SIZE as u64;
-            }
-            magic.store(SPSC_MAGIC, Ordering::Release);
-        } else {
-            let deadline = std::time::Instant::now() + crate::mmf_attach::INIT_WAIT;
-            loop {
-                match magic.load(Ordering::Acquire) {
-                    SPSC_MAGIC => break,
-                    0 | IN_PROGRESS if std::time::Instant::now() < deadline => {
-                        std::hint::spin_loop();
+        let header = raw_ptr as *mut SpscHeader;
+        // SAFETY: the mapping holds `total` bytes, the header is 64-byte
+        // aligned, and every handle reaches these words atomically while a
+        // layout can be under way.
+        let (magic, held_capacity, held_slot) = unsafe {
+            (
+                AtomicU64::from_ptr(std::ptr::addr_of_mut!((*header).magic)),
+                AtomicU64::from_ptr(std::ptr::addr_of_mut!((*header).capacity)),
+                AtomicU64::from_ptr(std::ptr::addr_of_mut!((*header).slot_size)),
+            )
+        };
+        let mismatch = |field, found, wanted| {
+            Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(field, found, wanted)))
+        };
+        match magic.load(Ordering::Acquire) {
+            SPSC_MAGIC => {}
+            0 => {
+                for (field, word, wanted) in [
+                    ("capacity", held_capacity, capacity as u64),
+                    ("slot size", held_slot, SPSC_SLOT_SIZE as u64),
+                ] {
+                    if let Err(found) = word.compare_exchange(0, wanted, Ordering::AcqRel, Ordering::Acquire)
+                        && found != wanted
+                    {
+                        return mismatch(field, found, wanted);
                     }
-                    _ => return Err(RingError::LayoutMismatch),
+                }
+                match magic.compare_exchange(0, SPSC_MAGIC, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) | Err(SPSC_MAGIC) => {}
+                    Err(found) => return mismatch("magic", found, SPSC_MAGIC),
                 }
             }
+            found => return mismatch("magic", found, SPSC_MAGIC),
         }
         let header = unsafe { &*(raw_ptr as *const SpscHeader) };
-        if header.capacity != capacity as u64 || header.slot_size != SPSC_SLOT_SIZE as u64 {
-            return Err(RingError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("capacity", header.capacity, capacity as u64),
+            ("slot size", header.slot_size, SPSC_SLOT_SIZE as u64),
+        ])
+        .map_err(RingError::LayoutMismatch)?;
         Ok(Self {
             _backing: SpscBacking::Shm(shm),
             raw_ptr, capacity,
@@ -393,18 +423,11 @@ impl SpscRingCore {
         expected_capacity: usize,
     ) -> Result<Self, RingError> {
         let total = spsc_ring_file_size(expected_capacity);
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::long_enough(shm.len(), total)?;
         let slice = shm.as_mut_slice();
         let raw_ptr = slice.as_mut_ptr();
         let header = unsafe { &*(raw_ptr as *const SpscHeader) };
-        if header.magic != SPSC_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != SPSC_SLOT_SIZE as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::header_matches(header, expected_capacity)?;
         Ok(Self {
             _backing: SpscBacking::Shm(shm),
             raw_ptr, capacity: expected_capacity,
@@ -420,13 +443,9 @@ impl SpscRingCore {
     ) -> Result<Self, RingError> {
         assert!(capacity.is_power_of_two() && capacity >= 2,
                 "capacity must be pow2 >= 2");
-        if region.region_len() < spsc_ring_file_size(capacity) {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::long_enough(region.region_len(), spsc_ring_file_size(capacity))?;
         let raw_ptr = region.region_ptr();
-        if !(raw_ptr as usize).is_multiple_of(REGION_ALIGN) {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::aligned(raw_ptr)?;
         unsafe { init_spsc_layout_raw(raw_ptr, capacity) };
         Ok(Self {
             _backing: SpscBacking::Region(Box::new(region)),
@@ -440,20 +459,11 @@ impl SpscRingCore {
     pub fn open_in_region<R: RegionOwner>(
         mut region: R, expected_capacity: usize,
     ) -> Result<Self, RingError> {
-        if region.region_len() < spsc_ring_file_size(expected_capacity) {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::long_enough(region.region_len(), spsc_ring_file_size(expected_capacity))?;
         let raw_ptr = region.region_ptr();
-        if !(raw_ptr as usize).is_multiple_of(REGION_ALIGN) {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::aligned(raw_ptr)?;
         let header = unsafe { &*(raw_ptr as *const SpscHeader) };
-        if header.magic != SPSC_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != SPSC_SLOT_SIZE as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
+        Self::header_matches(header, expected_capacity)?;
         Ok(Self {
             _backing: SpscBacking::Region(Box::new(region)),
             raw_ptr, capacity: expected_capacity,
@@ -536,6 +546,15 @@ impl SpscRingCore {
     /// read head to check emptiness, read payload, Release-store tail
     /// to free the slot.
     pub fn try_pop(&self, out: &mut [u8]) -> Result<usize, RingError> {
+        self.try_pop_if(out, |_| true).map(|(n, _)| n)
+    }
+
+    /// [`try_pop`](Self::try_pop) of an item whose kind, the slot's last
+    /// byte, `accept` takes: the bytes written and the kind. The kind is read
+    /// before the tail moves, so an item of a kind `accept` refuses stays on
+    /// the ring and the call returns [`RingError::NotAFrame`].
+    #[inline]
+    pub(crate) fn try_pop_if(&self, out: &mut [u8], accept: impl Fn(u8) -> bool) -> Result<(usize, u8), RingError> {
         if out.len() < SPSC_PAYLOAD_BYTES {
             return Err(RingError::PayloadTooLarge);
         }
@@ -546,6 +565,12 @@ impl SpscRingCore {
             return Err(RingError::Empty);
         }
         let slot = self.slot(tail as usize);
+        // SAFETY: the producer published this slot by the head the Acquire
+        // load read, and does not write it again until the tail passes it.
+        let kind = unsafe { (*slot.payload.get())[SPSC_PAYLOAD_BYTES - 1] };
+        if !accept(kind) {
+            return Err(RingError::NotAFrame);
+        }
         unsafe {
             let src = (*slot.payload.get()).as_ptr();
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), SPSC_PAYLOAD_BYTES);
@@ -575,7 +600,7 @@ impl SpscRingCore {
         header.tail.store(tail + 1, Ordering::Release);
         // The freed slot's next toucher is the producer core.
         crate::cache_ops::cldemote(slot as *const SpscSlot as *const u8);
-        Ok(SPSC_PAYLOAD_BYTES)
+        Ok((SPSC_PAYLOAD_BYTES, kind))
     }
 
     /// Peek the next slot without copying or releasing it. Returns
@@ -678,7 +703,7 @@ mod tests {
         let mut out = [0u8; SPSC_PAYLOAD_BYTES];
         ring.try_pop(&mut out).unwrap();
         assert_eq!(out, payload);
-        assert_eq!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty);
+        assert!(matches!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty));
     }
 
     /// A second create attaches with queued items in place; reset is
@@ -700,7 +725,7 @@ mod tests {
         assert_eq!(out, payload, "attach lost a queued item");
         assert!(matches!(
             SpscRingCore::create(&p, 4),
-            Err(RingError::LayoutMismatch),
+            Err(RingError::LayoutMismatch(_)),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle
@@ -708,8 +733,8 @@ mod tests {
         drop(ring);
         drop(ring2);
         let fresh = SpscRingCore::reset(&p, 8).unwrap();
-        assert_eq!(fresh.try_pop(&mut out).unwrap_err(), RingError::Empty,
-                   "reset kept a queued item");
+        assert!(matches!(fresh.try_pop(&mut out).unwrap_err(), RingError::Empty),
+                "reset kept a queued item");
         drop(fresh);
         std::fs::remove_file(&p).ok();
     }
@@ -764,16 +789,102 @@ mod tests {
         assert_eq!(out, payload);
     }
 
+    /// A shared-memory ring a handle left half laid out, its capacity and
+    /// slot size written and its magic not, is finished by the next
+    /// create-or-open at once rather than waited on; one an earlier SubEtha
+    /// left in progress is refused at once as another layout's magic.
+    #[test]
+    fn a_shm_layout_left_unfinished_is_finished_and_an_earlier_one_refused_at_once() {
+        use crate::shm_file::ShmFile;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the wall clock is after the epoch")
+            .as_nanos();
+        let capacity = 8;
+        let size = spsc_ring_file_size(capacity);
+        for (tag, magic) in [("unfinished", 0u64), ("earlier", 1u64)] {
+            let name = format!("spsc_shm_left_{tag}_{}_{nonce}", std::process::id());
+            let mut left = ShmFile::create_or_open_named(&name, size).expect("the region left behind");
+            let header = left.as_mut_slice().as_mut_ptr() as *mut SpscHeader;
+            unsafe {
+                (*header).capacity = capacity as u64;
+                (*header).slot_size = SPSC_SLOT_SIZE as u64;
+                (*header).magic = magic;
+            }
+            let started = std::time::Instant::now();
+            let found = SpscRingCore::create_or_open_from_shm(
+                ShmFile::create_or_open_named(&name, size).expect("the next handle's region"),
+                capacity,
+            );
+            assert!(
+                started.elapsed() < crate::mmf_attach::INIT_WAIT / 2,
+                "{tag}: returned only after {:?}",
+                started.elapsed()
+            );
+            if magic == 0 {
+                let ring = found.expect("the next handle finishes the layout");
+                let payload = [0x5Au8; SPSC_PAYLOAD_BYTES];
+                ring.try_push(&payload).expect("the finished ring takes an item");
+                let mut out = [0u8; SPSC_PAYLOAD_BYTES];
+                ring.try_pop(&mut out).expect("and gives it back");
+                assert_eq!(out, payload);
+            } else {
+                match found {
+                    Ok(_) => panic!("a ring another layout was building was attached"),
+                    Err(e) => assert!(
+                        matches!(&e, RingError::LayoutMismatch(m)
+                            if *m == crate::layout::Mismatch::new("magic", 1, SPSC_MAGIC)),
+                        "{e:?}"
+                    ),
+                }
+            }
+            drop(left);
+        }
+    }
+
+    /// Handles that create-or-open one shared-memory ring together each
+    /// lay it out from zero, none waiting on another, and all of them end
+    /// on the one ring: an item one pushes, another pops.
+    #[test]
+    fn handles_racing_to_lay_out_a_shm_ring_all_end_on_one_ring() {
+        use crate::shm_file::ShmFile;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the wall clock is after the epoch")
+            .as_nanos();
+        let name = format!("spsc_shm_race_{}_{nonce}", std::process::id());
+        let capacity = 8;
+        let size = spsc_ring_file_size(capacity);
+        let gate = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (name, gate) = (name.clone(), Arc::clone(&gate));
+                thread::spawn(move || {
+                    let shm = ShmFile::create_or_open_named(&name, size).expect("the shared region");
+                    gate.wait();
+                    SpscRingCore::create_or_open_from_shm(shm, capacity).expect("each handle lays out or attaches")
+                })
+            })
+            .collect();
+        let rings: Vec<SpscRingCore> =
+            handles.into_iter().map(|h| h.join().expect("the handle's thread")).collect();
+        let payload = [0x77u8; SPSC_PAYLOAD_BYTES];
+        rings[3].try_push(&payload).expect("one handle pushes");
+        let mut out = [0u8; SPSC_PAYLOAD_BYTES];
+        rings[6].try_pop(&mut out).expect("another pops what it pushed");
+        assert_eq!(out, payload);
+    }
+
     #[test]
     fn fills_to_capacity_then_full() {
         let ring = SpscRingCore::create_anon(4).unwrap();
         for i in 0..4u8 {
             ring.try_push(&[i; SPSC_PAYLOAD_BYTES]).unwrap();
         }
-        assert_eq!(
+        assert!(matches!(
             ring.try_push(&[99u8; SPSC_PAYLOAD_BYTES]).unwrap_err(),
             RingError::Full,
-        );
+        ));
         let mut out = [0u8; SPSC_PAYLOAD_BYTES];
         ring.try_pop(&mut out).unwrap();
         ring.try_push(&[99u8; SPSC_PAYLOAD_BYTES]).unwrap();
@@ -837,7 +948,7 @@ mod tests {
         peek.confirm();
         assert!(ring.peek_slot().is_none());
         let mut out = [0u8; SPSC_PAYLOAD_BYTES];
-        assert_eq!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty);
+        assert!(matches!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty));
     }
 
     /// A 64-byte-aligned heap region exercises the `RegionOwner` wiring
@@ -900,7 +1011,7 @@ mod tests {
         // SpscRingCore is not Debug, so match rather than unwrap_err.
         assert!(matches!(
             SpscRingCore::create_in_region(region, cap),
-            Err(RingError::LayoutMismatch),
+            Err(RingError::LayoutMismatch(_)),
         ));
     }
 

@@ -45,8 +45,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 
 use subetha_core::SwapCell;
 
+use crate::cross_process_waker::CrossProcessWaker;
 use crate::frame_ring::{FrameClass, LayoutHint};
 use crate::frame_region::FrameRegion;
+use crate::move_watch::MoveWatch;
 use crate::peer_directory::{
     PeerDirectory, CONSUMER_SLOT_CEILING, OWNER_NONE,
 };
@@ -89,6 +91,48 @@ impl RingShape {
             _ => panic!("AdaptiveRing shape_tag corrupted: {tag}"),
         }
     }
+}
+
+/// What a slot holds, as its kind: a Lamport slot's last byte, a Vyukov
+/// slot's sequence-word high bits. A plain item is zero, which a plain push
+/// leaves there without writing it.
+const KIND_PLAIN: u8 = 0;
+/// A slot holding an inline frame.
+const KIND_INLINE_FRAME: u8 = 1;
+/// A slot holding an offset frame's descriptor.
+pub(crate) const KIND_OFFSET_FRAME: u8 = 2;
+
+/// Bytes a plain item may carry on a shape built of Lamport cores: all of
+/// the slot but its last byte, which holds the item's kind.
+pub const PLAIN_ITEM_BYTES: usize = SPSC_PAYLOAD_BYTES - 1;
+
+/// Refuse a plain item longer than [`PLAIN_ITEM_BYTES`].
+fn plain_fits(payload: &[u8]) -> Result<(), RingError> {
+    if payload.len() > PLAIN_ITEM_BYTES {
+        return Err(RingError::PayloadTooLarge);
+    }
+    Ok(())
+}
+
+/// What [`AdaptiveRing::recv_any`] took off the ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingItem {
+    /// A plain item, sent with [`try_send`](AdaptiveRing::try_send): its
+    /// slot's payload bytes.
+    Plain,
+    /// A frame, sent with [`send_frame`](AdaptiveRing::send_frame): its
+    /// payload, by the class it travelled as.
+    Frame(FrameClass),
+}
+
+/// What [`AdaptiveRing::take_record`] took off the ring.
+#[cfg(any(feature = "tcp-bridge", feature = "quic-bridge"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Took {
+    /// A plain item or an inline frame, in the record.
+    Record,
+    /// An offset frame, its payload in the frame buffer.
+    Frame,
 }
 
 /// Shape-morphing ring with all four backing protocols pre-
@@ -275,6 +319,21 @@ pub struct AdaptiveRing {
     /// capacity ring's generation, which the capacity ring builds, drains
     /// and prunes alone. Every other ring's names outlive its handles.
     remove_names_on_drop: bool,
+
+    /// The blocking types' wakers this ring wakes after every shape morph;
+    /// shared with the capacity or locale ring this one backs.
+    moves: Arc<MoveWatch>,
+
+    /// Each producer slot's shape at its last push through this handle,
+    /// plus one, zero before any: a producer stays on that shape's lane
+    /// until the consumer has emptied it, so none of its items overtakes
+    /// an earlier one across a morph.
+    lane_shape: Box<[AtomicU8]>,
+}
+
+/// A lane record per producer slot the directory can hand out, none set.
+fn lane_table() -> Box<[AtomicU8]> {
+    (0..crate::peer_directory::PRODUCER_SLOT_CEILING).map(|_| AtomicU8::new(0)).collect()
 }
 
 unsafe impl Send for AdaptiveRing {}
@@ -558,6 +617,8 @@ impl AdaptiveRing {
             holders: None,
             also_remove_on_last: Vec::new(),
             remove_names_on_drop: false,
+            moves: Arc::default(),
+            lane_shape: lane_table(),
             morph_refusals: AtomicU64::new(0),
             mode_refusals: AtomicU64::new(0),
             contract: None,
@@ -648,6 +709,8 @@ impl AdaptiveRing {
             holders: None,
             also_remove_on_last: Vec::new(),
             remove_names_on_drop: false,
+            moves: Arc::default(),
+            lane_shape: lane_table(),
             morph_refusals: AtomicU64::new(0),
             mode_refusals: AtomicU64::new(0),
             contract: None,
@@ -700,7 +763,7 @@ impl AdaptiveRing {
         });
 
         let vyukov_path = with_suffix(base, ".vyukov.bin");
-        let vyukov = Arc::new(SharedRing::create(&vyukov_path, capacity)?);
+        let vyukov = Arc::new(SharedRing::create_or_attach(&vyukov_path, capacity)?);
 
         let directory = Arc::new(
             PeerDirectory::create(with_suffix(base, ".peers.bin"))?,
@@ -729,6 +792,8 @@ impl AdaptiveRing {
             holders: None,
             also_remove_on_last: Vec::new(),
             remove_names_on_drop: false,
+            moves: Arc::default(),
+            lane_shape: lane_table(),
             morph_refusals: AtomicU64::new(0),
             mode_refusals: AtomicU64::new(0),
             contract: None,
@@ -820,6 +885,8 @@ impl AdaptiveRing {
             holders: None,
             also_remove_on_last: Vec::new(),
             remove_names_on_drop: false,
+            moves: Arc::default(),
+            lane_shape: lane_table(),
             morph_refusals: AtomicU64::new(0),
             mode_refusals: AtomicU64::new(0),
             contract: None,
@@ -976,6 +1043,8 @@ impl AdaptiveRing {
             holders: None,
             also_remove_on_last: Vec::new(),
             remove_names_on_drop: false,
+            moves: Arc::default(),
+            lane_shape: lane_table(),
             morph_refusals: AtomicU64::new(0),
             mode_refusals: AtomicU64::new(0),
             contract: None,
@@ -1088,7 +1157,7 @@ impl AdaptiveRing {
         // SPSC backing - attach, validate magic, no re-init.
         let spsc_shm = crate::shm_file::ShmFile::open_named_secured(
             &format!("{name_prefix}_spsc"), spsc_size, namespace, sddl,
-        ).map_err(|e| RingError::IoError(e.kind()))?;
+        ).map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         let spsc = Arc::new(SpscRingCore::open_from_shm(spsc_shm, expected_capacity)?);
 
         // Per-producer pairs: MPSC backings, and MPMC backings with one
@@ -1114,7 +1183,7 @@ impl AdaptiveRing {
         // Vyukov backing.
         let vyukov_shm = crate::shm_file::ShmFile::open_named_secured(
             &format!("{name_prefix}_vyukov"), vyukov_size, namespace, sddl,
-        ).map_err(|e| RingError::IoError(e.kind()))?;
+        ).map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         let vyukov = Arc::new(SharedRing::open_from_shm(vyukov_shm, expected_capacity)?);
 
         // A dump asks about one ring, so its span starts here rather
@@ -1135,6 +1204,8 @@ impl AdaptiveRing {
             holders: None,
             also_remove_on_last: Vec::new(),
             remove_names_on_drop: false,
+            moves: Arc::default(),
+            lane_shape: lane_table(),
             morph_refusals: AtomicU64::new(0),
             mode_refusals: AtomicU64::new(0),
             contract: None,
@@ -1197,7 +1268,7 @@ impl AdaptiveRing {
             return Ok(self);
         }
         if self.current_shape() == RingShape::Vyukov {
-            return Err(RingError::LayoutMismatch);
+            return Err(RingError::Stamped);
         }
         // Stamp lines are sized to the substrate producer-slot
         // ceiling, not the construction hint, so producer growth
@@ -1224,7 +1295,11 @@ impl AdaptiveRing {
                     if let Some(k) = kind
                         && region.stamp_kind() != k
                     {
-                        return Err(RingError::LayoutMismatch);
+                        return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                            "stamp kind",
+                            region.stamp_kind() as u64,
+                            k as u64,
+                        )));
                     }
                     region
                 }
@@ -1242,12 +1317,16 @@ impl AdaptiveRing {
                 } else {
                     let shm = crate::shm_file::ShmFile::open_named_secured(
                         &name, size, *ns, sddl.as_deref(),
-                    ).map_err(|e| RingError::IoError(e.kind()))?;
+                    ).map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
                     let region = OrderingRegion::open_shm(shm, lines)?;
                     if let Some(k) = kind
                         && region.stamp_kind() != k
                     {
-                        return Err(RingError::LayoutMismatch);
+                        return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                            "stamp kind",
+                            region.stamp_kind() as u64,
+                            k as u64,
+                        )));
                     }
                     region
                 }
@@ -1688,7 +1767,10 @@ impl AdaptiveRing {
             ),
             // Anonymous backings cannot be published by a peer: any
             // growth on this instance created them locally already.
-            BackingId::Anon => Err(RingError::LayoutMismatch),
+            BackingId::Anon => Err(RingError::IoError(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "an anonymous ring publishes no backing for a peer to open",
+            ))),
         }
     }
 
@@ -1772,10 +1854,10 @@ impl AdaptiveRing {
             return Err(AdaptiveError::TooManyProducers);
         }
         if slot >= self.directory.published()
-            && self.grow_rings_to(slot + 1).is_err()
+            && let Err(e) = self.grow_rings_to(slot + 1)
         {
             self.directory.release_producer_slot(slot);
-            return Err(AdaptiveError::GrowthFailed);
+            return Err(AdaptiveError::GrowthFailed(e));
         }
         #[cfg(debug_assertions)]
         crate::ring_trace::note(crate::ring_trace::What::RegisteredProducer, usize::MAX, slot, 0);
@@ -1797,11 +1879,15 @@ impl AdaptiveRing {
         if !self.directory.claim_producer_slot_at(producer_id) {
             return Ok(false);
         }
-        let grew = producer_id < self.directory.published() || self.grow_rings_to(producer_id + 1).is_ok();
+        let grown = if producer_id < self.directory.published() {
+            Ok(())
+        } else {
+            self.grow_rings_to(producer_id + 1)
+        };
         #[cfg(debug_assertions)]
         crate::ring_trace::note(crate::ring_trace::What::RegisteredProducer, usize::MAX, producer_id, 0);
         self.producer_admitted();
-        if grew { Ok(true) } else { Err(AdaptiveError::GrowthFailed) }
+        grown.map(|()| true).map_err(AdaptiveError::GrowthFailed)
     }
 
     /// The producer ids registered right now, across every process.
@@ -1890,17 +1976,26 @@ impl AdaptiveRing {
     /// Unregister a consumer slot. The leaving consumer transfers
     /// its MPMC ring ownership to the remaining consumers itself
     /// (it is the single owner, so the direct transfer is safe),
-    /// then releases the slot.
+    /// then releases the slot. An id at or past
+    /// [`CONSUMER_SLOT_CEILING`] names no consumer and is ignored. A
+    /// ring handed over wakes every waiter the ring's moves wake, so a
+    /// consumer parked on its own empty rings finds the backlog it was
+    /// given.
     pub fn unregister_consumer(&self, consumer_id: usize) {
+        if consumer_id >= CONSUMER_SLOT_CEILING {
+            return;
+        }
         let me = consumer_id as u16;
         let remaining: Vec<u16> = self.directory.claimed_consumer_slots()
             .into_iter()
             .filter(|s| *s != me)
             .collect();
         let n = self.directory.published();
+        let mut handed = false;
         for r in 0..n {
             let (owner, _) = self.directory.ring_owner(r);
             if owner == me {
+                handed = true;
                 let to = match remaining.get(r % remaining.len().max(1)) {
                     Some(to) => *to,
                     None => OWNER_NONE,
@@ -1925,6 +2020,9 @@ impl AdaptiveRing {
         self.directory.release_consumer_slot(consumer_id);
         self.designate_single_reader();
         self.reshape_for_counts();
+        if handed {
+            self.moves.moved();
+        }
     }
 
     /// Report a scan that found nothing to pop while a ring owned by
@@ -2136,7 +2234,7 @@ impl AdaptiveRing {
     /// Advance the drainer-lease epoch (dead-drainer takeover after
     /// [`DRAINER_GRACE_EPOCHS`] missed beats). The QoS-aware sidecar
     /// ticks this once per scan; standalone callers tick it
-    /// themselves, mirroring `OwnerLease::tick_epoch`.
+    /// themselves.
     pub fn tick_drainer_epoch(&self) -> Result<u64, RingError> {
         let ord = self.ordering.as_ref().ok_or(RingError::NotStamped)?;
         Ok(ord.region.tick_drainer_epoch())
@@ -2163,9 +2261,17 @@ impl AdaptiveRing {
     /// transparently; the matching `try_recv` strips it.
     pub fn try_send(&self, producer_id: usize, payload: &[u8]) -> Result<(), RingError> {
         self.ensure_synced();
-        let shape = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
+        let current = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
+        let shape = self.lane_for(producer_id, current);
         if let Some(ord) = &self.ordering {
-            return self.stamped_send_inner(ord, shape, producer_id, payload);
+            let pushed = self.stamped_send_inner(ord, shape, producer_id, payload);
+            if pushed.is_ok() {
+                self.note_lane(producer_id, shape);
+            }
+            return pushed;
+        }
+        if shape != RingShape::Vyukov {
+            plain_fits(payload)?;
         }
         let pushed = match shape {
             RingShape::Spsc => self.spsc.try_push(payload),
@@ -2183,6 +2289,9 @@ impl AdaptiveRing {
             }
             RingShape::Vyukov => self.vyukov.try_push(payload),
         };
+        if pushed.is_ok() {
+            self.note_lane(producer_id, shape);
+        }
         // Noted after the push lands, so the order against a morph in
         // the same dump is the order that decides whether the backing
         // this chose is still walked.
@@ -2208,6 +2317,76 @@ impl AdaptiveRing {
         pushed
     }
 
+    /// The shape `producer_id`'s next push goes to: the shape of its last
+    /// push while that lane still holds items, and `current` once the
+    /// consumer has emptied it. Only this producer pushes into its lane, so
+    /// an empty lane means the consumer has taken all it sent there.
+    fn lane_for(&self, producer_id: usize, current: RingShape) -> RingShape {
+        let Some(last) = self.lane_shape.get(producer_id) else {
+            return current;
+        };
+        match last.load(Ordering::Relaxed) {
+            0 => current,
+            tag => {
+                let last = RingShape::from_u8(tag - 1);
+                if last == current || self.lane_is_empty(last, producer_id) {
+                    current
+                } else {
+                    last
+                }
+            }
+        }
+    }
+
+    /// Whether `producer_id`'s next push finds room in the lane it goes to,
+    /// which can be a full lane of the shape the ring left while another
+    /// shape has room.
+    pub(crate) fn has_room_for(&self, producer_id: usize) -> bool {
+        let current = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
+        match self.lane_for(producer_id, current) {
+            RingShape::Spsc => self.spsc.approx_len() < self.spsc.capacity(),
+            RingShape::Mpsc => self.mpsc.rings.load().get(producer_id).is_some_and(|r| r.approx_len() < r.capacity()),
+            RingShape::Mpmc => self.mpmc.rings.load().get(producer_id).is_some_and(|r| r.approx_len() < r.capacity()),
+            RingShape::Vyukov => self.vyukov.approx_len() < self.vyukov.capacity(),
+        }
+    }
+
+    /// Whether a frame of `len` bytes sent under `hint` travels inline in
+    /// its slot rather than in a block of the frame region.
+    fn frame_inline(len: usize, hint: LayoutHint) -> bool {
+        match hint {
+            LayoutHint::ForceInline => true,
+            LayoutHint::ForceOffset => false,
+            LayoutHint::Auto => len <= Self::FRAME_INLINE_BUDGET,
+        }
+    }
+
+    /// Whether `producer_id`'s next frame send of `len` bytes under `hint`
+    /// can land now: its lane has room and, for a frame that travels in a
+    /// block of the frame region, a block is free.
+    pub(crate) fn has_frame_room_for(&self, producer_id: usize, len: usize, hint: LayoutHint) -> bool {
+        self.has_room_for(producer_id) && (Self::frame_inline(len, hint) || self.frame_region().has_free_block())
+    }
+
+    /// Record that `producer_id`'s last push went to `shape`.
+    fn note_lane(&self, producer_id: usize, shape: RingShape) {
+        if let Some(last) = self.lane_shape.get(producer_id) {
+            last.store(shape as u8 + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether `producer_id`'s lane in `shape` holds nothing: the one SPSC
+    /// ring, its own MPSC or MPMC ring, or the shared Vyukov ring, which
+    /// holds every producer's items.
+    fn lane_is_empty(&self, shape: RingShape, producer_id: usize) -> bool {
+        match shape {
+            RingShape::Spsc => self.spsc.approx_len() == 0,
+            RingShape::Mpsc => self.mpsc.rings.load().get(producer_id).is_none_or(|r| r.approx_len() == 0),
+            RingShape::Mpmc => self.mpmc.rings.load().get(producer_id).is_none_or(|r| r.approx_len() == 0),
+            RingShape::Vyukov => self.vyukov.approx_len() == 0,
+        }
+    }
+
     /// Adaptive-path pop. `consumer_id` selects the consumer's
     /// round-robin partition for the MPMC shape. For SPSC, MPSC,
     /// and Vyukov shapes the id is ignored (one consumer).
@@ -2224,9 +2403,10 @@ impl AdaptiveRing {
             return self.ordered_recv_inner(ord, shape, consumer_id, out)
                 .map(|(n, _stamp)| n);
         }
-        // Every shape the ring has left drains before the current one,
-        // so a morph never strands (or reorders ahead of) in-flight
-        // items.
+        // Every shape the ring has left drains before the current one, so
+        // a morph strands nothing. A producer moves to a new shape only
+        // once its lane in the old one is empty, so its items keep their
+        // order; items of different producers have none to keep.
         for used in self.other_used_shapes(shape) {
             if !self.may_walk_stale(used, consumer_id) {
                 continue;
@@ -2359,7 +2539,8 @@ impl AdaptiveRing {
             }
             // Not made yet, or its maker is still laying it out: the sync
             // after the maker's epoch bump looks again.
-            Err(RingError::IoError(std::io::ErrorKind::NotFound)) | Err(RingError::LayoutMismatch) => {}
+            Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(RingError::LayoutMismatch(_)) => {}
             Err(e) => eprintln!("subetha: the payload region of {prefix} could not be opened: {e:?}"),
         }
     }
@@ -2376,7 +2557,7 @@ impl AdaptiveRing {
     ///
     /// Not available on stamped (ordering) rings - frames and stamps
     /// both claim the slot head, so they are mutually exclusive;
-    /// returns [`RingError::LayoutMismatch`] there.
+    /// returns [`RingError::Stamped`] there.
     pub fn send_frame(&self, producer_id: usize, payload: &[u8])
         -> Result<FrameClass, RingError>
     {
@@ -2389,18 +2570,12 @@ impl AdaptiveRing {
         -> Result<FrameClass, RingError>
     {
         if self.ordering.is_some() {
-            return Err(RingError::LayoutMismatch);
+            return Err(RingError::Stamped);
         }
-        let inline = match hint {
-            LayoutHint::ForceInline => {
-                if payload.len() > Self::FRAME_INLINE_BUDGET {
-                    return Err(RingError::PayloadTooLarge);
-                }
-                true
-            }
-            LayoutHint::ForceOffset => false,
-            LayoutHint::Auto => payload.len() <= Self::FRAME_INLINE_BUDGET,
-        };
+        if matches!(hint, LayoutHint::ForceInline) && payload.len() > Self::FRAME_INLINE_BUDGET {
+            return Err(RingError::PayloadTooLarge);
+        }
+        let inline = Self::frame_inline(payload.len(), hint);
         let len = payload.len() as u32;
         if inline {
             // [class:u8][len:u32][payload bytes]; fits the 56-byte
@@ -2409,27 +2584,28 @@ impl AdaptiveRing {
             buf[0] = FrameClass::Inline as u8;
             buf[1..5].copy_from_slice(&len.to_le_bytes());
             buf[5..5 + payload.len()].copy_from_slice(payload);
-            self.try_send(producer_id, &buf[..5 + payload.len()])?;
+            self.send_kind(producer_id, &buf[..5 + payload.len()], KIND_INLINE_FRAME)?;
             Ok(FrameClass::Inline)
         } else {
             let region = self.frame_region();
             if payload.len() > region.block_size() {
                 return Err(RingError::PayloadTooLarge);
             }
-            let idx = region.alloc().ok_or(RingError::Full)?;
+            let (idx, held) = region.alloc_tagged().ok_or(RingError::Full)?;
             region.write_block(idx, payload);
-            // [class:u8][len:u32][block_idx:u32][region instance:u64]
-            let mut buf = [0u8; 17];
+            // [class:u8][len:u32][block_idx:u32][region instance:u64][allocation tag:u64]
+            let mut buf = [0u8; 25];
             buf[0] = FrameClass::Offset as u8;
             buf[1..5].copy_from_slice(&len.to_le_bytes());
             buf[5..9].copy_from_slice(&idx.to_le_bytes());
             buf[9..17].copy_from_slice(&region.instance().to_le_bytes());
-            match self.try_send(producer_id, &buf) {
+            buf[17..25].copy_from_slice(&held.to_le_bytes());
+            match self.send_kind(producer_id, &buf, KIND_OFFSET_FRAME) {
                 Ok(()) => Ok(FrameClass::Offset),
                 Err(e) => {
                     // Descriptor push failed (ring full): return the
                     // block so it is not leaked.
-                    region.free(idx);
+                    region.free_tagged(idx, held);
                     Err(e)
                 }
             }
@@ -2451,39 +2627,215 @@ impl AdaptiveRing {
     /// the name is now absent or a later sender has made a new region
     /// under it; on Unix, a region whose name was removed while the ring
     /// was in use and made again.
+    ///
+    /// A plain item next on the ring stays there, for
+    /// [`recv_any`](Self::recv_any) or [`try_recv`](Self::try_recv), and the
+    /// call returns [`RingError::NotAFrame`]. A frame that fails its checks
+    /// is taken off and refused with `IoError(InvalidData)`, reading and
+    /// freeing nothing: a kind and class that disagree, an inline length
+    /// past [`FRAME_INLINE_BUDGET`](Self::FRAME_INLINE_BUDGET), or an offset
+    /// descriptor naming no region, a block past the region, a length past
+    /// the block, or a block that does not carry the descriptor's
+    /// allocation tag.
     pub fn recv_frame(&self, consumer_id: usize, out: &mut Vec<u8>)
         -> Result<FrameClass, RingError>
     {
         if self.ordering.is_some() {
-            return Err(RingError::LayoutMismatch);
+            return Err(RingError::Stamped);
         }
         // SPSC_PAYLOAD_BYTES (64) holds any shape's slot.
         let mut slot = [0u8; SPSC_PAYLOAD_BYTES];
-        self.try_recv(consumer_id, &mut slot)?;
+        let (_, kind) = self.recv_kind(consumer_id, &mut slot, &|kind| kind != KIND_PLAIN)?;
+        self.decode_frame(kind, &slot, out)
+    }
+
+    /// Take the next item, a plain item or a frame, and say which. A plain
+    /// item's bytes are its slot's payload: [`PLAIN_ITEM_BYTES`] on a shape
+    /// built of Lamport cores, [`PAYLOAD_BYTES`] on the Vyukov shape. A
+    /// frame's are its payload, read from the payload region and its block
+    /// freed for an offset frame. `consumer_id` selects the consumer as for
+    /// [`try_recv`](Self::try_recv). A frame that fails its checks is taken
+    /// off and refused as [`recv_frame`](Self::recv_frame) refuses it. Not
+    /// available on stamped rings.
+    pub fn recv_any(&self, consumer_id: usize, out: &mut Vec<u8>) -> Result<RingItem, RingError> {
+        if self.ordering.is_some() {
+            return Err(RingError::Stamped);
+        }
+        let mut slot = [0u8; SPSC_PAYLOAD_BYTES];
+        let (n, kind) = self.recv_kind(consumer_id, &mut slot, &|_| true)?;
+        if kind == KIND_PLAIN {
+            out.clear();
+            out.extend_from_slice(&slot[..n.min(PLAIN_ITEM_BYTES)]);
+            return Ok(RingItem::Plain);
+        }
+        self.decode_frame(kind, &slot, out).map(RingItem::Frame)
+    }
+
+    /// One slot of a kind `accept` takes, by the walk
+    /// [`try_recv`](Self::try_recv) makes: every shape the ring has left,
+    /// then the current one. Its bytes and kind; an item of a kind `accept`
+    /// refuses stays on the ring and the call returns
+    /// [`RingError::NotAFrame`].
+    fn recv_kind(
+        &self,
+        consumer_id: usize,
+        out: &mut [u8],
+        accept: &impl Fn(u8) -> bool,
+    ) -> Result<(usize, u8), RingError> {
+        self.ensure_synced();
+        let shape = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
+        for used in self.other_used_shapes(shape) {
+            if !self.may_walk_stale(used, consumer_id) {
+                continue;
+            }
+            match self.shape_pop_if(used, consumer_id, out, accept) {
+                Ok(took) => return Ok(took),
+                Err(RingError::Empty) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.shape_pop_if(shape, consumer_id, out, accept)
+    }
+
+    /// The next slot, of any kind, as another ring takes it back through
+    /// [`send_kind`](Self::send_kind): the bytes of `out` that carry its
+    /// item and its kind. Unstamped rings only.
+    pub(crate) fn take_slot(&self, consumer_id: usize, out: &mut [u8]) -> Result<(usize, u8), RingError> {
+        let (n, kind) = self.recv_kind(consumer_id, out, &|_| true)?;
+        let room = if kind == KIND_PLAIN { PLAIN_ITEM_BYTES } else { PAYLOAD_BYTES };
+        Ok((n.min(room), kind))
+    }
+
+    /// Push `payload` as an item of `kind`, which the slot carries where its
+    /// backing has room: a Lamport slot's last byte, a Vyukov slot's
+    /// sequence word. `producer_id` selects the backing as for
+    /// [`try_send`](Self::try_send). `payload` is at most
+    /// [`PLAIN_ITEM_BYTES`] on a Lamport shape and [`PAYLOAD_BYTES`] on the
+    /// Vyukov shape.
+    pub(crate) fn send_kind(&self, producer_id: usize, payload: &[u8], kind: u8) -> Result<(), RingError> {
+        plain_fits(payload)?;
+        self.ensure_synced();
+        let current = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
+        let shape = self.lane_for(producer_id, current);
+        let mut image = [0u8; SPSC_PAYLOAD_BYTES];
+        image[..payload.len()].copy_from_slice(payload);
+        image[PLAIN_ITEM_BYTES] = kind;
+        let pushed = match shape {
+            RingShape::Spsc => self.spsc.try_push(&image),
+            RingShape::Mpsc => {
+                let rings = self.mpsc.rings.load();
+                rings.get(producer_id).ok_or(RingError::PayloadTooLarge)?.try_push(&image)
+            }
+            RingShape::Mpmc => {
+                let rings = self.mpmc.rings.load();
+                rings.get(producer_id).ok_or(RingError::PayloadTooLarge)?.try_push(&image)
+            }
+            RingShape::Vyukov => self.vyukov.try_push_kind(payload, kind),
+        };
+        if pushed.is_ok() {
+            self.note_lane(producer_id, shape);
+        }
+        pushed
+    }
+
+    /// The next item as the bridges ship it to a ring on another host. A
+    /// plain item or an inline frame fills `record`: its bytes, zero to
+    /// [`PLAIN_ITEM_BYTES`], then its kind in the last byte. An offset frame
+    /// is taken as [`recv_frame`](Self::recv_frame) takes it, its payload
+    /// into `frame` and its block freed, because the block is this host's.
+    /// A stamped ring's items go as plain items without their stamps.
+    #[cfg(any(feature = "tcp-bridge", feature = "quic-bridge"))]
+    pub(crate) fn take_record(
+        &self,
+        consumer_id: usize,
+        record: &mut [u8; SPSC_PAYLOAD_BYTES],
+        frame: &mut Vec<u8>,
+    ) -> Result<Took, RingError> {
+        let (n, kind) = if self.ordering.is_some() {
+            (self.try_recv(consumer_id, record)?, KIND_PLAIN)
+        } else {
+            self.recv_kind(consumer_id, record, &|_| true)?
+        };
+        if kind == KIND_OFFSET_FRAME {
+            self.decode_frame(kind, record, frame)?;
+            return Ok(Took::Frame);
+        }
+        let room = if kind == KIND_PLAIN { PLAIN_ITEM_BYTES } else { PAYLOAD_BYTES };
+        record[n.min(room)..PLAIN_ITEM_BYTES].fill(0);
+        record[PLAIN_ITEM_BYTES] = kind;
+        Ok(Took::Record)
+    }
+
+    /// The largest frame a send carries: the payload region's block size,
+    /// the region made now if a send has not made it yet, as the next
+    /// oversized send would make it.
+    #[cfg(any(feature = "tcp-bridge", feature = "quic-bridge"))]
+    pub(crate) fn frame_capacity(&self) -> usize {
+        self.frame_region().block_size()
+    }
+
+    /// Push a record [`take_record`](Self::take_record) made, as an item of
+    /// the kind its last byte names: a plain item or an inline frame. A
+    /// record naming any other kind is refused with
+    /// [`RingError::InvalidArgument`], as is an inline frame on a stamped
+    /// ring.
+    #[cfg(any(feature = "tcp-bridge", feature = "quic-bridge"))]
+    pub(crate) fn send_record(
+        &self,
+        producer_id: usize,
+        record: &[u8; SPSC_PAYLOAD_BYTES],
+    ) -> Result<(), RingError> {
+        let kind = record[PLAIN_ITEM_BYTES];
+        match kind {
+            KIND_PLAIN if self.ordering.is_some() => self.try_send(producer_id, &record[..PLAIN_ITEM_BYTES]),
+            KIND_PLAIN => self.send_kind(producer_id, &record[..PLAIN_ITEM_BYTES], kind),
+            KIND_INLINE_FRAME if self.ordering.is_none() => self.send_kind(producer_id, &record[..PAYLOAD_BYTES], kind),
+            KIND_INLINE_FRAME => Err(RingError::InvalidArgument("a stamped ring carries no frames")),
+            _ => Err(RingError::InvalidArgument("a record names a kind a bridge does not carry")),
+        }
+    }
+
+    /// The frame a slot of `kind` holds, onto `out` (cleared first): inline
+    /// bytes, or an offset frame's payload, its block freed. A slot that
+    /// fails a check is refused with `IoError(InvalidData)`, reading and
+    /// freeing nothing.
+    fn decode_frame(&self, kind: u8, slot: &[u8], out: &mut Vec<u8>) -> Result<FrameClass, RingError> {
         let len = u32::from_le_bytes([slot[1], slot[2], slot[3], slot[4]]) as usize;
         out.clear();
-        if slot[0] == FrameClass::Inline as u8 {
-            out.extend_from_slice(&slot[5..5 + len]);
-            Ok(FrameClass::Inline)
-        } else {
-            let idx = u32::from_le_bytes([slot[5], slot[6], slot[7], slot[8]]);
-            let mut named = [0u8; 8];
-            named.copy_from_slice(&slot[9..17]);
-            let named = u64::from_le_bytes(named);
-            let region = self.frame_region_to_read()?;
-            // The descriptor names the laying-out of the region its payload
-            // went into; zero is a sender that names none. Naming another
-            // one, it was sent into a region that has since gone and been
-            // replaced under the same name: the payload went with the old
-            // region, and the block it names is the new region's, so it is
-            // neither read nor freed.
-            if named != 0 && named != region.instance() {
-                return Err(RingError::IoError(std::io::ErrorKind::NotFound));
+        if kind == KIND_INLINE_FRAME && slot[0] == FrameClass::Inline as u8 {
+            if len > Self::FRAME_INLINE_BUDGET {
+                return Err(crate::frame_region::not_a_frame("an inline frame's length is past the inline budget"));
             }
-            region.read_block_into(idx, len, out);
-            region.free(idx);
-            Ok(FrameClass::Offset)
+            out.extend_from_slice(&slot[5..5 + len]);
+            return Ok(FrameClass::Inline);
         }
+        if kind != KIND_OFFSET_FRAME || slot[0] != FrameClass::Offset as u8 {
+            return Err(crate::frame_region::not_a_frame("the slot's kind and class name no frame"));
+        }
+        let idx = u32::from_le_bytes([slot[5], slot[6], slot[7], slot[8]]);
+        let word = |at: usize| {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&slot[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        let (named, held) = (word(9), word(17));
+        // Every region this build lays out draws a nonzero instance.
+        if named == 0 {
+            return Err(crate::frame_region::not_a_frame("the descriptor names no region"));
+        }
+        let region = self.frame_region_to_read()?;
+        // Naming another laying-out, the frame was sent into a region that
+        // has since gone and been replaced under the same name: the payload
+        // went with the old region, and the block it names is the new
+        // region's, so it is neither read nor freed.
+        if named != region.instance() {
+            return Err(RingError::IoError(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the frame's payload went with a region since replaced under the same name",
+            )));
+        }
+        region.take_tagged(idx, held, len, out)?;
+        Ok(FrameClass::Offset)
     }
 
     /// As [`try_recv`](Self::try_recv) on a stamped ring, also
@@ -2536,7 +2888,7 @@ impl AdaptiveRing {
             // stamped 64-byte slot layout does not fit its 56-byte
             // slots. morph_to rejects the transition, so this arm is
             // a defensive layout error, not a reachable path.
-            RingShape::Vyukov => return Err(RingError::LayoutMismatch),
+            RingShape::Vyukov => return Err(RingError::Stamped),
         };
         let stamp = ord.region.next_stamp(producer_id);
         let mut buf = [0u8; SPSC_PAYLOAD_BYTES];
@@ -2589,7 +2941,7 @@ impl AdaptiveRing {
                         RingShape::Spsc => self.spsc.try_pop(&mut buf),
                         RingShape::Mpsc => self.mpsc_pop(&mut buf),
                         RingShape::Mpmc => self.mpmc_pop(consumer_id, &mut buf),
-                        RingShape::Vyukov => Err(RingError::LayoutMismatch),
+                        RingShape::Vyukov => Err(RingError::Stamped),
                     }?;
                 }
                 let stamp = u64::from_le_bytes(
@@ -2695,7 +3047,7 @@ impl AdaptiveRing {
             RingShape::Vyukov => &[],
         };
         if rings.is_empty() {
-            return Err(RingError::LayoutMismatch);
+            return Err(RingError::Stamped);
         }
         // The release gates cover every producer slot that has ever
         // stamped: the published slot count, not the region's
@@ -2795,14 +3147,19 @@ impl AdaptiveRing {
 
     fn mpsc_pop(&self, out: &mut [u8]) -> Result<usize, RingError> {
         let rings = self.mpsc.rings.load();
-        self.mpsc_pop_in(&rings, out)
+        self.mpsc_pop_in(&rings, out, &|_| true).map(|(n, _)| n)
     }
 
+    /// The next item of a kind `accept` takes from the producer rings, in
+    /// drain order: its bytes and kind. A ring whose next item is of a kind
+    /// `accept` refuses ends the scan with that ring's
+    /// [`RingError::NotAFrame`], the item left in place.
     fn mpsc_pop_in(
         &self,
         rings: &[Arc<SpscRingCore>],
         out: &mut [u8],
-    ) -> Result<usize, RingError> {
+        accept: &impl Fn(u8) -> bool,
+    ) -> Result<(usize, u8), RingError> {
         let n = rings.len();
         if n == 0 {
             return Err(RingError::Empty);
@@ -2810,9 +3167,13 @@ impl AdaptiveRing {
         let start = self.mpsc.next_drain.load(Ordering::Relaxed);
         for i in 0..n {
             let idx = (start + i) % n;
-            if let Ok(bytes) = rings[idx].try_pop(out) {
-                self.mpsc.next_drain.store((idx + 1) % n, Ordering::Relaxed);
-                return Ok(bytes);
+            match rings[idx].try_pop_if(out, accept) {
+                Ok(took) => {
+                    self.mpsc.next_drain.store((idx + 1) % n, Ordering::Relaxed);
+                    return Ok(took);
+                }
+                Err(RingError::Empty) => {}
+                Err(e) => return Err(e),
             }
         }
         Err(RingError::Empty)
@@ -2827,15 +3188,20 @@ impl AdaptiveRing {
     /// process died.
     fn mpmc_pop(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, RingError> {
         let rings = self.mpmc.rings.load();
-        self.mpmc_pop_in(&rings, consumer_id, out)
+        self.mpmc_pop_in(&rings, consumer_id, out, &|_| true).map(|(n, _)| n)
     }
 
+    /// [`mpmc_pop`](Self::mpmc_pop) of an item of a kind `accept` takes:
+    /// its bytes and kind. A drained ring whose next item is of a kind
+    /// `accept` refuses ends the scan with [`RingError::NotAFrame`], the
+    /// item left in place.
     fn mpmc_pop_in(
         &self,
         rings: &[Arc<SpscRingCore>],
         consumer_id: usize,
         out: &mut [u8],
-    ) -> Result<usize, RingError> {
+        accept: &impl Fn(u8) -> bool,
+    ) -> Result<(usize, u8), RingError> {
         let cursor_line = self.mpmc.consumer_cursors.get(consumer_id)
             .ok_or(RingError::PayloadTooLarge)?;
         let me = consumer_id as u16;
@@ -2869,10 +3235,10 @@ impl AdaptiveRing {
                     owner as usize,
                 );
                 crate::spsc_ring::set_pop_ring(idx);
-                match rings[idx].try_pop(out) {
-                    Ok(bytes) => {
+                match rings[idx].try_pop_if(out, accept) {
+                    Ok(took) => {
                         cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok(took);
                     }
                     // Nothing here: the scan moves to the next ring.
                     Err(RingError::Empty) => {}
@@ -2888,10 +3254,10 @@ impl AdaptiveRing {
                         me as usize,
                     );
                     crate::spsc_ring::set_pop_ring(idx);
-                match rings[idx].try_pop(out) {
-                        Ok(bytes) => {
+                match rings[idx].try_pop_if(out, accept) {
+                        Ok(took) => {
                             cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok(took);
                         }
                         // Claimed and empty: kept, and the scan goes on.
                         Err(RingError::Empty) => {}
@@ -2916,10 +3282,10 @@ impl AdaptiveRing {
                         owner as usize,
                     );
                     crate::spsc_ring::set_pop_ring(idx);
-                    match rings[idx].try_pop(out) {
-                        Ok(bytes) => {
+                    match rings[idx].try_pop_if(out, accept) {
+                        Ok(took) => {
                             cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok(took);
                         }
                         Err(RingError::Empty) => {}
                         Err(e) => return Err(e),
@@ -2939,10 +3305,10 @@ impl AdaptiveRing {
             if probes % 1024 == 1023 && self.directory.try_takeover(idx, owner, me) {
                 TAKEOVERS.fetch_add(1, Ordering::Relaxed);
                 crate::spsc_ring::set_pop_ring(idx);
-                match rings[idx].try_pop(out) {
-                    Ok(bytes) => {
+                match rings[idx].try_pop_if(out, accept) {
+                    Ok(took) => {
                         cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok(took);
                     }
                     // Taken over and empty after all: the scan ends with
                     // the Empty the caller is told below.
@@ -3020,7 +3386,7 @@ impl AdaptiveRing {
         // stamped ring is served by the merge flag
         // (set_ordering_mode) instead of this morph.
         if self.ordering.is_some() && new_shape == RingShape::Vyukov {
-            return Err(RingError::LayoutMismatch);
+            return Err(RingError::Stamped);
         }
 
         // Bump the pin generation so existing pins see
@@ -3049,7 +3415,25 @@ impl AdaptiveRing {
                 self.vyukov.approx_len(),
             ));
         }
+        // Producers follow the new tag at once, into a backing that can
+        // have room the old one lacked.
+        self.moves.moved();
         Ok(())
+    }
+
+    /// Wake every waiter on `consumer` and `producer` after each shape
+    /// morph of this ring, whatever makes it. A blocking type registers
+    /// its wakers here; the ring holds them weakly.
+    pub(crate) fn watch_moves(&self, consumer: &Arc<CrossProcessWaker>, producer: &Arc<CrossProcessWaker>) {
+        self.moves.watch(consumer, producer);
+    }
+
+    /// Wake the waker pairs registered with `moves` after each shape
+    /// morph, in place of this ring's own. A capacity or locale ring calls
+    /// this on each backing it builds, before anything else can reach it,
+    /// so the waiters on the outer ring wake when a backing reshapes.
+    pub(crate) fn share_moves(&mut self, moves: &Arc<MoveWatch>) {
+        self.moves = Arc::clone(moves);
     }
 
     /// Whether one shape's backing holds no items right now.
@@ -3062,20 +3446,24 @@ impl AdaptiveRing {
         }
     }
 
-    /// Every shape this ring has been in apart from `current`, each of
-    /// which may still hold items a producer pushed after it stopped
-    /// being current.
+    /// Every shape this ring has been in apart from `current`, in this
+    /// handle or any other on the ring, each of which may still hold items
+    /// a producer pushed after it stopped being current. Another handle's
+    /// shape counts because its producers push there whatever this handle's
+    /// own shape is.
     fn other_used_shapes(&self, current: RingShape) -> impl Iterator<Item = RingShape> {
-        let set = self.used_shapes.load(Ordering::Acquire);
+        let set = self.used_shapes.load(Ordering::Acquire) | self.directory.walked();
         [RingShape::Spsc, RingShape::Mpsc, RingShape::Mpmc, RingShape::Vyukov]
             .into_iter()
             .filter(move |s| *s != current && set & (1 << *s as u8) != 0)
     }
 
-    /// Note that `shape` has been in use, so the pop path keeps
-    /// draining it for the life of the ring.
+    /// Note that `shape` has been in use, here and in the directory every
+    /// handle reads, so every handle's pop path keeps draining it for the
+    /// life of the ring.
     fn mark_shape_used(&self, shape: RingShape) {
         self.used_shapes.fetch_or(1 << shape as u8, Ordering::AcqRel);
+        self.directory.mark_walked(1 << shape as u8);
     }
 
     /// Whether `consumer_id` may drain a backing of `shape`.
@@ -3130,6 +3518,19 @@ impl AdaptiveRing {
         consumer_id: usize,
         out: &mut [u8],
     ) -> Result<usize, RingError> {
+        self.shape_pop_if(shape, consumer_id, out, &|_| true).map(|(n, _)| n)
+    }
+
+    /// [`shape_pop`](Self::shape_pop) of an item of a kind `accept` takes:
+    /// its bytes and kind. An item of a kind `accept` refuses stays on the
+    /// ring and the call returns [`RingError::NotAFrame`].
+    fn shape_pop_if(
+        &self,
+        shape: RingShape,
+        consumer_id: usize,
+        out: &mut [u8],
+        accept: &impl Fn(u8) -> bool,
+    ) -> Result<(usize, u8), RingError> {
         // A single-reader shape is served to the designated reader
         // alone, whether it is the current backing or a stale one -
         // `may_walk_stale` is the one rule for both. A consumer the
@@ -3141,10 +3542,10 @@ impl AdaptiveRing {
         }
         crate::spsc_ring::set_pop_context(consumer_id, shape as u8);
         let took = match shape {
-            RingShape::Spsc => self.spsc.try_pop(out),
-            RingShape::Mpsc => self.mpsc_pop(out),
-            RingShape::Mpmc => self.mpmc_pop(consumer_id, out),
-            RingShape::Vyukov => self.vyukov.try_pop(out),
+            RingShape::Spsc => self.spsc.try_pop_if(out, accept),
+            RingShape::Mpsc => self.mpsc_pop_in(&self.mpsc.rings.load(), out, accept),
+            RingShape::Mpmc => self.mpmc_pop_in(&self.mpmc.rings.load(), consumer_id, out, accept),
+            RingShape::Vyukov => self.vyukov.try_pop_if(out, accept),
         };
         // The MPMC grid notes its pop against the ring it drained. The
         // single-reader backings have no ring index, so they are noted
@@ -3217,7 +3618,7 @@ fn ring_region(
     sddl: Option<&str>,
 ) -> Result<crate::shm_file::ShmFile, RingError> {
     let mut shm = crate::shm_file::ShmFile::create_named_secured(name, size, namespace, sddl)
-        .map_err(|e| RingError::IoError(e.kind()))?;
+        .map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
     shm.keep_name();
     Ok(shm)
 }
@@ -3261,9 +3662,12 @@ fn remove_grown_pairs(
         let mut report = UnlinkReport::default();
         report.remove_shm(&format!("{prefix}_mpsc_{i}"), namespace);
         report.remove_shm(&format!("{prefix}_mpmc_{i}"), namespace);
-        if let Some((_, kind, _)) = &report.first_failure {
+        if let Some((path, kind, text)) = &report.first_failure {
             name_first_refusal(&report, "a ring created over an earlier one", prefix);
-            return Err(RingError::IoError(*kind));
+            return Err(RingError::IoError(std::io::Error::new(
+                *kind,
+                format!("an earlier ring's {} could not be removed: {text}", path.display()),
+            )));
         }
         if report.missing == 2 {
             break;
@@ -3324,7 +3728,7 @@ fn open_published_half(
         Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => {
             (ring_region(name, size, namespace, sddl)?, true)
         }
-        Err(e) => return Err(RingError::IoError(e.kind())),
+        Err(e) => return Err(crate::mmf_attach::attach_error(e, RingError::LayoutMismatch)),
     };
     Ok((SpscRingCore::create_or_open_from_shm(shm, capacity)?, remade))
 }
@@ -3399,7 +3803,7 @@ impl AdaptiveRing {
         let peers = with_suffix(base, ".peers.bin");
         let published = match PeerDirectory::open(&peers) {
             Ok(directory) => directory.published().max(max_producers),
-            Err(RingError::IoError(std::io::ErrorKind::NotFound)) => max_producers,
+            Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound => max_producers,
             Err(e) => {
                 report.failed += 1;
                 report.first_failure = Some((
@@ -3476,7 +3880,7 @@ impl AdaptiveRing {
         let peers = format!("{name_prefix}_peers");
         let published = match PeerDirectory::open_shm_secured(&peers, namespace, None) {
             Ok(directory) => directory.published().max(max_producers),
-            Err(RingError::IoError(std::io::ErrorKind::NotFound)) => max_producers,
+            Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound => max_producers,
             Err(e) => {
                 report.failed += 1;
                 report.first_failure = Some((
@@ -3524,7 +3928,7 @@ impl AdaptiveRing {
 }
 
 /// Why [`AdaptiveRing::with_last_holder`] refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum LastHolderError {
     /// An anonymous ring has no files or names, so there is nothing for a
     /// last holder to remove and asking for the behavior is a mistake
@@ -3546,10 +3950,17 @@ impl std::fmt::Display for LastHolderError {
     }
 }
 
-impl std::error::Error for LastHolderError {}
+impl std::error::Error for LastHolderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LastHolderError::NoBackingFiles => None,
+            LastHolderError::Region(e) => Some(e),
+        }
+    }
+}
 
 /// Error type for AdaptiveRing registration / morph operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AdaptiveError {
     /// `register_producer` refused: a caller-declared contract
     /// ceiling ([`AdaptiveRing::with_contract`]) or the substrate
@@ -3559,9 +3970,32 @@ pub enum AdaptiveError {
     /// `register_consumer` refused: same two cases on the consumer
     /// axis.
     TooManyConsumers,
-    /// Producer registration claimed a slot but creating / opening
-    /// the grown backing failed (I/O); the slot was released.
-    GrowthFailed,
+    /// Creating or opening the grown backing a producer needs failed, for
+    /// the reason the ring error carries: the operating system's refusal,
+    /// or a backing of another shape under the name. `register_producer`
+    /// releases the slot it claimed; `carry_producer` keeps its claim.
+    GrowthFailed(RingError),
+}
+
+impl std::fmt::Display for AdaptiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyProducers => write!(f, "the ring is at its producer ceiling"),
+            Self::TooManyConsumers => write!(f, "the ring is at its consumer ceiling"),
+            Self::GrowthFailed(e) => {
+                write!(f, "the grown producer backing could not be created or opened: {e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AdaptiveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::GrowthFailed(e) => Some(e),
+            Self::TooManyProducers | Self::TooManyConsumers => None,
+        }
+    }
 }
 
 /// Handle pinned to one shape of the parent [`AdaptiveRing`].
@@ -3621,6 +4055,7 @@ impl<'a> PinnedRing<'a> {
     /// Native SPSC push. Caller assumes single-producer ownership
     /// and ensures pin validity is checked at meaningful intervals.
     pub fn spsc_try_push(&self, payload: &[u8]) -> Result<(), RingError> {
+        plain_fits(payload)?;
         self.parent.spsc.try_push(payload)
     }
 
@@ -3633,19 +4068,21 @@ impl<'a> PinnedRing<'a> {
     pub fn mpsc_try_push(&self, producer_id: usize, payload: &[u8]) -> Result<(), RingError> {
         let ring = self.mpsc_rings.get(producer_id)
             .ok_or(RingError::PayloadTooLarge)?;
+        plain_fits(payload)?;
         ring.try_push(payload)
     }
 
     /// MPSC pop (round-robin across the producer rings captured at
     /// pin time; a grown producer set invalidates the pin).
     pub fn mpsc_try_pop(&self, out: &mut [u8]) -> Result<usize, RingError> {
-        self.parent.mpsc_pop_in(&self.mpsc_rings, out)
+        self.parent.mpsc_pop_in(&self.mpsc_rings, out, &|_| true).map(|(n, _)| n)
     }
 
     /// MPMC push to a specific producer ring (captured at pin time).
     pub fn mpmc_try_push(&self, producer_id: usize, payload: &[u8]) -> Result<(), RingError> {
         let ring = self.mpmc_rings.get(producer_id)
             .ok_or(RingError::PayloadTooLarge)?;
+        plain_fits(payload)?;
         ring.try_push(payload)
     }
 
@@ -3653,7 +4090,7 @@ impl<'a> PinnedRing<'a> {
     /// from the shared directory (correctness under consumer joins /
     /// leaves); the ring array is the pin-time capture.
     pub fn mpmc_try_pop(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, RingError> {
-        self.parent.mpmc_pop_in(&self.mpmc_rings, consumer_id, out)
+        self.parent.mpmc_pop_in(&self.mpmc_rings, consumer_id, out, &|_| true).map(|(n, _)| n)
     }
 
     /// Vyukov MPMC push.
@@ -4489,6 +4926,65 @@ mod tests {
         );
     }
 
+    /// A producer whose items still sit in the shape the ring left keeps
+    /// pushing there until the consumer has taken them, so a morph never
+    /// lets its later items overtake its earlier ones.
+    #[test]
+    fn a_producer_stays_on_its_old_lane_until_the_consumer_has_emptied_it() {
+        let ring = AdaptiveRing::create_anon(2, 1, 8).expect("an anonymous ring");
+        let a = ring.register_producer().expect("the first producer");
+        let c = ring.register_consumer().expect("the consumer");
+        assert_eq!(ring.current_shape(), RingShape::Spsc);
+        ring.try_send(a, &[1]).expect("send 1");
+        ring.try_send(a, &[2]).expect("send 2");
+        let b = ring.register_producer().expect("a second producer reshapes the ring");
+        assert_eq!(ring.current_shape(), RingShape::Mpsc);
+        ring.try_send(a, &[3]).expect("send 3");
+        assert_eq!(ring.spsc.approx_len(), 3, "the third item follows the first two into the old shape");
+        let mut out = [0u8; SPSC_PAYLOAD_BYTES];
+        for want in 1..=3u8 {
+            ring.try_recv(c, &mut out).expect("receive");
+            assert_eq!(out[0], want);
+        }
+        ring.try_send(a, &[4]).expect("send 4");
+        assert_eq!(ring.spsc.approx_len(), 0, "an emptied lane lets the producer move to the new shape");
+        ring.try_recv(c, &mut out).expect("receive 4");
+        assert_eq!(out[0], 4);
+        ring.unregister_producer(b);
+    }
+
+    /// A consumer finds what a producer pushed through another handle on
+    /// the ring when that handle moved to a shape this one never used.
+    #[test]
+    fn a_consumer_finds_items_pushed_in_a_shape_only_another_handle_used() {
+        use crate::ring_holders::LastHolder;
+
+        let prefix = std::env::temp_dir().join(format!(
+            "subetha_walked_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the wall clock is after the epoch")
+                .as_nanos()
+        ));
+        let producing = AdaptiveRing::create(&prefix, 2, 1, 8)
+            .expect("create a file-backed ring")
+            .with_last_holder(4, LastHolder::Unlink, &[])
+            .expect("the creator takes a hold");
+        let consuming = AdaptiveRing::open(&prefix, 2, 1, 8)
+            .expect("open the same ring")
+            .with_last_holder(4, LastHolder::Unlink, &[])
+            .expect("the opener takes a hold");
+        producing.morph_to(RingShape::Mpsc).expect("move the producing handle to MPSC");
+        consuming.pin_shape();
+        let c = consuming.register_consumer().expect("the consumer");
+        let p = producing.register_producer().expect("the producer");
+        producing.try_send(p, &[7]).expect("send through the producing handle");
+        let mut out = [0u8; SPSC_PAYLOAD_BYTES];
+        consuming.try_recv(c, &mut out).expect("the consumer walks the shape the other handle used");
+        assert_eq!(out[0], 7);
+    }
+
     /// A held ring outlives every holder but the last, and the last one
     /// out takes the backings with it.
     ///
@@ -4563,6 +5059,38 @@ mod tests {
             "a ring with no hold outlives its handle: {after:?}",
         );
         AdaptiveRing::unlink(&prefix, 1);
+    }
+
+    /// A create over a ring another handle holds attaches to every backing,
+    /// the Vyukov ring included, so an item already in it survives and the
+    /// second handle receives it.
+    #[test]
+    fn a_second_create_attaches_to_a_ring_another_handle_holds() {
+        let dir = std::env::temp_dir();
+        let stem = format!(
+            "subetha_twocreate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the wall clock is after the epoch")
+                .as_nanos()
+        );
+        let prefix = dir.join(&stem);
+        {
+            let first = AdaptiveRing::create(&prefix, 1, 1, 16).expect("the first create");
+            let producer = first.register_producer().expect("a producer");
+            first.morph_to(RingShape::Vyukov).expect("the first handle moves to the Vyukov ring");
+            first.try_send(producer, b"kept").expect("an item into the Vyukov ring");
+
+            let second = AdaptiveRing::create(&prefix, 1, 1, 16).expect("a second create attaches");
+            let consumer = second.register_consumer().expect("a consumer");
+            second.morph_to(RingShape::Vyukov).expect("the second handle moves to the Vyukov ring");
+            let mut slot = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
+            second.try_recv(consumer, &mut slot).expect("the item the first handle sent is still there");
+            assert_eq!(&slot[..4], b"kept");
+        }
+        let report = AdaptiveRing::unlink(&prefix, 1);
+        assert_eq!(report.failed, 0, "the ring's files were removed: {:?}", report.first_failure);
     }
 
     /// `unlink` removes a file ring's holders region after every region it
@@ -4737,7 +5265,7 @@ mod tests {
         let refused = AdaptiveRing::open_shmfs(&name, 1, 1, 64)
             .and_then(|r| r.with_ordering_stamps_kind(StampKind::Monotonic));
         assert!(
-            matches!(refused, Err(RingError::LayoutMismatch)),
+            matches!(refused, Err(RingError::LayoutMismatch(_))),
             "an attacher asking for another stamp kind is refused"
         );
         assert_eq!(owner.ordering_mode(), Some(OrderingMode::MergeStrict), "the creator's mode survives the refusal");
@@ -4776,7 +5304,7 @@ mod tests {
         );
         let attach = AdaptiveRing::open_shmfs(&name, 1, 1, 64);
         assert!(
-            matches!(&attach, Err(RingError::IoError(std::io::ErrorKind::NotFound))),
+            matches!(&attach, Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound),
             "an attach to a ring nobody made reported {:?}",
             attach.as_ref().err()
         );
@@ -4934,7 +5462,7 @@ mod tests {
         let received = owner.recv_frame(0, &mut out);
         if cfg!(windows) {
             assert!(
-                matches!(received, Err(RingError::IoError(std::io::ErrorKind::NotFound))),
+                matches!(&received, Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound),
                 "a frame whose payload region is gone reported {received:?} with {} bytes starting {:?}",
                 out.len(),
                 &out[..out.len().min(8)]
@@ -4979,7 +5507,7 @@ mod tests {
         let mut out = Vec::new();
         let first = owner.recv_frame(0, &mut out);
         assert!(
-            matches!(first, Err(RingError::IoError(std::io::ErrorKind::NotFound))),
+            matches!(&first, Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound),
             "a frame whose payload region was replaced reported {first:?} with {} bytes starting {:?}",
             out.len(),
             &out[..out.len().min(8)]
@@ -5052,7 +5580,7 @@ mod tests {
         assert_eq!(AdaptiveRing::unlink_shmfs(&name, 1), UnlinkReport::default());
         let attach = AdaptiveRing::open_shmfs(&name, 1, 1, 64);
         assert!(
-            matches!(&attach, Err(RingError::IoError(std::io::ErrorKind::NotFound))),
+            matches!(&attach, Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound),
             "an attach after unlink_shmfs reported {:?}",
             attach.as_ref().err()
         );
@@ -5084,10 +5612,31 @@ mod tests {
         drop(opener);
         let gone = AdaptiveRing::open_shmfs(&name, 1, 1, 64);
         assert!(
-            matches!(&gone, Err(RingError::IoError(std::io::ErrorKind::NotFound))),
+            matches!(&gone, Err(RingError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound),
             "an attach after the last holder left reported {:?}",
             gone.as_ref().err()
         );
+    }
+
+    /// An attach at a larger capacity than a shm ring was made with is
+    /// refused at the first backing it reaches, the SPSC region, with that
+    /// region's length against the length the attach asked for. Unix holds
+    /// the length the region was made with; a Windows section holds it
+    /// rounded up to a whole 4096-byte page.
+    #[test]
+    fn attaching_to_a_shm_ring_at_a_larger_capacity_is_a_length_mismatch() {
+        let name = ShmRing::named("shm_larger");
+        let _made = AdaptiveRing::create_shmfs(&name, 1, 1, 64).expect("create a shm-backed ring");
+        let made = crate::spsc_ring::spsc_ring_file_size(64);
+        let held = if cfg!(windows) { made.next_multiple_of(4096) } else { made };
+        let asked = crate::spsc_ring::spsc_ring_file_size(1024);
+        match AdaptiveRing::open_shmfs(&name, 1, 1, 1024) {
+            Err(RingError::LayoutMismatch(m)) => assert_eq!(
+                m,
+                crate::layout::Mismatch::new("length", held as u64, asked as u64)
+            ),
+            other => panic!("an attach at a larger capacity reported {:?}", other.err()),
+        }
     }
 
     #[test]
@@ -5166,7 +5715,7 @@ mod tests {
 
         let mut buf = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
         buf[..4].copy_from_slice(&7u32.to_le_bytes());
-        ring.try_send(0, &buf).unwrap();
+        ring.try_send(0, &buf[..PLAIN_ITEM_BYTES]).unwrap();
 
         let mut out = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
         let took = ring.try_recv(survivor, &mut out);
@@ -5292,7 +5841,7 @@ mod tests {
         for i in 0..3u32 {
             let mut buf = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
             buf[..4].copy_from_slice(&i.to_le_bytes());
-            ring.try_send(0, &buf).unwrap();
+            ring.try_send(0, &buf[..PLAIN_ITEM_BYTES]).unwrap();
         }
 
         // Morph to MPSC: no data moves; the SPSC backing becomes
@@ -5306,7 +5855,7 @@ mod tests {
         // still pending; the stale walk delivers old-before-new.
         let mut buf = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
         buf[..4].copy_from_slice(&99u32.to_le_bytes());
-        ring.try_send(0, &buf).unwrap();
+        ring.try_send(0, &buf[..PLAIN_ITEM_BYTES]).unwrap();
 
         let mut seen = Vec::new();
         let mut out = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
@@ -5393,7 +5942,7 @@ mod tests {
                         // The size race_bus sends: inline, one slot.
                         ring.send_frame(producer_id, &buf[..34]).map(|_| ())
                     } else {
-                        ring.try_send(producer_id, &buf)
+                        ring.try_send(producer_id, &buf[..PLAIN_ITEM_BYTES])
                     };
                     match sent_one {
                         Ok(()) => {
@@ -5643,13 +6192,152 @@ mod tests {
         assert_eq!(out, b"tiny");
         // ForceInline rejects an over-budget payload.
         let big = vec![0u8; AdaptiveRing::FRAME_INLINE_BUDGET + 1];
-        assert_eq!(ring.send_frame_as(0, &big, LayoutHint::ForceInline).unwrap_err(),
-                   RingError::PayloadTooLarge);
+        assert!(matches!(ring.send_frame_as(0, &big, LayoutHint::ForceInline).unwrap_err(),
+                         RingError::PayloadTooLarge));
         // Auto inlines exactly at the budget.
         let at = vec![7u8; AdaptiveRing::FRAME_INLINE_BUDGET];
         assert_eq!(ring.send_frame(0, &at).unwrap(), FrameClass::Inline);
         ring.recv_frame(0, &mut out).unwrap();
         assert_eq!(out, at);
+    }
+
+    #[test]
+    fn a_slot_that_holds_no_frame_reads_and_frees_no_block() {
+        use crate::frame_ring::FrameClass;
+        let ring = AdaptiveRing::create_anon(2, 2, 64).unwrap();
+        // A block another frame holds.
+        let region = ring.frame_region();
+        let (idx, held) = region.alloc_tagged().unwrap();
+        region.write_block(idx, b"another frame's");
+        let descriptor = |instance: u64, tag: u64| {
+            let mut slot = [0u8; 25];
+            slot[0] = FrameClass::Offset as u8;
+            slot[1..5].copy_from_slice(&15u32.to_le_bytes());
+            slot[5..9].copy_from_slice(&idx.to_le_bytes());
+            slot[9..17].copy_from_slice(&instance.to_le_bytes());
+            slot[17..25].copy_from_slice(&tag.to_le_bytes());
+            slot
+        };
+        let mut out = Vec::new();
+        // The reported case, a plain item of nine bytes shaped like a
+        // descriptor: no frame, so it stays on the ring for a plain receive.
+        let short = descriptor(0, 0);
+        ring.try_send(0, &short[..9]).unwrap();
+        assert!(matches!(ring.recv_frame(0, &mut out), Err(RingError::NotAFrame)));
+        assert_eq!(ring.recv_any(0, &mut out).unwrap(), RingItem::Plain, "the plain item stayed");
+        assert_eq!(&out[..9], &short[..9]);
+        // Slots marked as frames whose descriptors fail a check are taken
+        // off and refused.
+        let other_tag = descriptor(region.instance(), held + 2);
+        let even_tag = descriptor(region.instance(), held + 1);
+        let no_region = descriptor(0, held);
+        let mut inline_too_long = [0u8; 9];
+        inline_too_long[1..5].copy_from_slice(&200u32.to_le_bytes());
+        for (item, kind) in [
+            (&other_tag[..], KIND_OFFSET_FRAME),
+            (&even_tag[..], KIND_OFFSET_FRAME),
+            (&no_region[..], KIND_OFFSET_FRAME),
+            (&inline_too_long[..], KIND_INLINE_FRAME),
+            (&other_tag[..], KIND_INLINE_FRAME),
+        ] {
+            ring.send_kind(0, item, kind).unwrap();
+            let refused = ring.recv_frame(0, &mut out).unwrap_err();
+            assert!(
+                matches!(&refused, RingError::IoError(e) if e.kind() == std::io::ErrorKind::InvalidData),
+                "{item:?} as kind {kind} was taken as a frame: {refused:?}",
+            );
+            assert!(out.is_empty(), "a refused slot reads nothing");
+        }
+        assert!(matches!(ring.recv_any(0, &mut out), Err(RingError::Empty)), "each refused frame was taken off");
+        region.take_tagged(idx, held, 15, &mut out).unwrap();
+        assert_eq!(out, b"another frame's", "the held block was neither read nor freed");
+    }
+
+    #[test]
+    fn recv_any_takes_plain_items_and_frames_in_order_and_says_which() {
+        use crate::frame_ring::{FrameClass, LayoutHint};
+        for (shape, plain_room) in [(RingShape::Spsc, PLAIN_ITEM_BYTES), (RingShape::Vyukov, PAYLOAD_BYTES)] {
+            let ring = AdaptiveRing::create_anon(2, 2, 64).unwrap();
+            ring.morph_to(shape).unwrap();
+            let big = vec![3u8; 3000];
+            ring.try_send(0, b"one").unwrap();
+            ring.send_frame(0, b"an inline frame").unwrap();
+            if shape == RingShape::Spsc {
+                // Kinds travel with their items through a morph.
+                ring.morph_to(RingShape::Mpsc).unwrap();
+            }
+            ring.send_frame_as(0, &big, LayoutHint::Auto).unwrap();
+            ring.try_send(0, b"two").unwrap();
+            let mut out = Vec::new();
+            assert_eq!(ring.recv_any(0, &mut out).unwrap(), RingItem::Plain, "{shape:?}");
+            assert_eq!(out.len(), plain_room);
+            assert_eq!(&out[..3], b"one");
+            assert_eq!(ring.recv_frame(0, &mut out).unwrap(), FrameClass::Inline);
+            assert_eq!(out, b"an inline frame");
+            assert_eq!(ring.recv_any(0, &mut out).unwrap(), RingItem::Frame(FrameClass::Offset));
+            assert_eq!(out, big);
+            // A frame receive leaves a plain item where it is.
+            assert!(matches!(ring.recv_frame(0, &mut out), Err(RingError::NotAFrame)), "{shape:?}");
+            assert_eq!(ring.recv_any(0, &mut out).unwrap(), RingItem::Plain);
+            assert_eq!(&out[..3], b"two");
+            assert!(matches!(ring.recv_any(0, &mut out), Err(RingError::Empty)));
+        }
+        // A plain item leaves a Lamport slot's last byte for its kind.
+        let ring = AdaptiveRing::create_anon(2, 2, 64).unwrap();
+        assert!(matches!(ring.try_send(0, &[1u8; PLAIN_ITEM_BYTES + 1]), Err(RingError::PayloadTooLarge)));
+        ring.try_send(0, &[1u8; PLAIN_ITEM_BYTES]).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(ring.recv_any(0, &mut out).unwrap(), RingItem::Plain);
+        assert_eq!(out, [1u8; PLAIN_ITEM_BYTES]);
+    }
+
+    #[cfg(any(feature = "tcp-bridge", feature = "quic-bridge"))]
+    #[test]
+    fn a_record_carries_each_kind_and_an_offset_frame_leaves_as_its_payload() {
+        use crate::frame_ring::{FrameClass, LayoutHint};
+        let from = AdaptiveRing::create_anon(1, 1, 64).unwrap();
+        let to = AdaptiveRing::create_anon(1, 1, 64).unwrap();
+        from.try_send(0, &[7u8; PLAIN_ITEM_BYTES]).unwrap();
+        from.send_frame_as(0, b"inline", LayoutHint::Auto).unwrap();
+        from.send_frame_as(0, &[9u8; 200], LayoutHint::ForceOffset).unwrap();
+
+        let mut record = [0u8; SPSC_PAYLOAD_BYTES];
+        let mut frame = Vec::new();
+        assert_eq!(from.take_record(0, &mut record, &mut frame).unwrap(), Took::Record);
+        assert_eq!(record[PLAIN_ITEM_BYTES], KIND_PLAIN);
+        to.send_record(0, &record).unwrap();
+        assert_eq!(from.take_record(0, &mut record, &mut frame).unwrap(), Took::Record);
+        assert_eq!(record[PLAIN_ITEM_BYTES], KIND_INLINE_FRAME);
+        to.send_record(0, &record).unwrap();
+        assert_eq!(from.take_record(0, &mut record, &mut frame).unwrap(), Took::Frame);
+        assert_eq!(frame, [9u8; 200], "an offset frame leaves as its payload");
+        let mut out = Vec::new();
+        assert!(matches!(from.recv_any(0, &mut out), Err(RingError::Empty)), "and the frame is off its ring");
+        assert!(200 <= to.frame_capacity());
+
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Plain);
+        assert_eq!(out, [7u8; PLAIN_ITEM_BYTES]);
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Frame(FrameClass::Inline));
+        assert_eq!(out, b"inline");
+
+        // A record names only the kinds a bridge carries.
+        for kind in [KIND_OFFSET_FRAME, 9] {
+            record[PLAIN_ITEM_BYTES] = kind;
+            assert!(matches!(to.send_record(0, &record), Err(RingError::InvalidArgument(_))), "kind {kind}");
+        }
+
+        // A Vyukov slot's payload is shorter than a record's; the rest is
+        // zero, whatever the buffer held.
+        let vyukov = AdaptiveRing::create_anon(1, 1, 64).unwrap();
+        vyukov.morph_to(RingShape::Vyukov).unwrap();
+        vyukov.try_send(0, &[5u8; PAYLOAD_BYTES]).unwrap();
+        record.fill(0xEE);
+        assert_eq!(vyukov.take_record(0, &mut record, &mut frame).unwrap(), Took::Record);
+        assert_eq!(&record[..PAYLOAD_BYTES], &[5u8; PAYLOAD_BYTES][..]);
+        assert_eq!(&record[PAYLOAD_BYTES..], &[0u8; SPSC_PAYLOAD_BYTES - PAYLOAD_BYTES][..]);
+        to.send_record(0, &record).unwrap();
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Plain);
+        assert_eq!(&out[..PAYLOAD_BYTES], &[5u8; PAYLOAD_BYTES][..]);
     }
 
     #[test]
@@ -5660,9 +6348,9 @@ mod tests {
             .unwrap()
             .with_ordering_stamps()
             .unwrap();
-        assert_eq!(ring.send_frame(0, b"x").unwrap_err(), RingError::LayoutMismatch);
+        assert!(matches!(ring.send_frame(0, b"x").unwrap_err(), RingError::Stamped));
         let mut out = Vec::new();
-        assert_eq!(ring.recv_frame(0, &mut out).unwrap_err(), RingError::LayoutMismatch);
+        assert!(matches!(ring.recv_frame(0, &mut out).unwrap_err(), RingError::Stamped));
     }
 
     #[test]
@@ -5813,8 +6501,8 @@ mod tests {
             .with_contract(crate::ring_contract::RingContract::from_counts(2, 1));
         pinned.register_producer().unwrap();
         pinned.register_producer().unwrap();
-        assert_eq!(pinned.register_producer().unwrap_err(),
-                   AdaptiveError::TooManyProducers);
+        let refused = pinned.register_producer().unwrap_err();
+        assert!(matches!(refused, AdaptiveError::TooManyProducers), "{refused:?}");
     }
 
     #[test]
@@ -6098,12 +6786,13 @@ mod tests {
         let pinned = ring.pin_current_shape();
         assert_eq!(pinned.shape(), RingShape::Spsc);
 
-        let payload = [0xAAu8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
+        let payload = [0xAAu8; PLAIN_ITEM_BYTES];
         pinned.spsc_try_push(&payload).unwrap();
         let mut out = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
         let n = pinned.spsc_try_pop(&mut out).unwrap();
         assert_eq!(n, ADAPTIVE_SPSC_PAYLOAD_BYTES);
-        assert_eq!(out, payload);
+        assert_eq!(out[..PLAIN_ITEM_BYTES], payload);
+        assert_eq!(out[PLAIN_ITEM_BYTES], KIND_PLAIN, "the slot's last byte holds a plain item's kind");
         assert!(pinned.is_still_valid());
     }
 
@@ -6131,8 +6820,8 @@ mod tests {
 
         // 57 bytes exceed the stamped cap.
         let too_big = [0u8; STAMPED_PAYLOAD_BYTES + 1];
-        assert_eq!(ring.try_send(0, &too_big).unwrap_err(),
-                   RingError::PayloadTooLarge);
+        assert!(matches!(ring.try_send(0, &too_big).unwrap_err(),
+                         RingError::PayloadTooLarge));
 
         let payload = [0xC3u8; STAMPED_PAYLOAD_BYTES];
         ring.try_send(0, &payload).unwrap();
@@ -6148,28 +6837,28 @@ mod tests {
         let ring = AdaptiveRing::create_anon(2, 1, 64).unwrap();
         assert!(!ring.is_stamped());
         assert_eq!(ring.inversions(), 0);
-        assert_eq!(ring.set_ordering_mode(OrderingMode::MergeByStamp).unwrap_err(),
-                   RingError::NotStamped);
-        assert_eq!(ring.refresh_watermark(0).unwrap_err(), RingError::NotStamped);
+        assert!(matches!(ring.set_ordering_mode(OrderingMode::MergeByStamp).unwrap_err(),
+                         RingError::NotStamped));
+        assert!(matches!(ring.refresh_watermark(0).unwrap_err(), RingError::NotStamped));
         let pinned = ring.pin_current_shape();
         let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
-        assert_eq!(pinned.ordered_try_pop(0, &mut out).unwrap_err(),
-                   RingError::NotStamped);
-        assert_eq!(pinned.stamped_try_push(0, &[1u8; 8]).unwrap_err(),
-                   RingError::NotStamped);
+        assert!(matches!(pinned.ordered_try_pop(0, &mut out).unwrap_err(),
+                         RingError::NotStamped));
+        assert!(matches!(pinned.stamped_try_push(0, &[1u8; 8]).unwrap_err(),
+                         RingError::NotStamped));
     }
 
     #[test]
     fn stamped_ring_rejects_vyukov_morph_and_vyukov_ring_rejects_stamps() {
         let ring = stamped_anon(2, 1, StampKind::Monotonic);
-        assert_eq!(ring.morph_to(RingShape::Vyukov).unwrap_err(),
-                   RingError::LayoutMismatch);
+        assert!(matches!(ring.morph_to(RingShape::Vyukov).unwrap_err(),
+                         RingError::Stamped));
 
         let vyukov_first = AdaptiveRing::create_anon(2, 1, 64).unwrap();
         vyukov_first.morph_to(RingShape::Vyukov).unwrap();
         assert!(matches!(
             vyukov_first.with_ordering_stamps(),
-            Err(RingError::LayoutMismatch)
+            Err(RingError::Stamped)
         ));
     }
 
@@ -6214,7 +6903,7 @@ mod tests {
             assert_eq!(got, expected,
                        "merge pop must deliver global push order");
         }
-        assert_eq!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty);
+        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty));
         assert_eq!(ring.inversions(), 0,
                    "merged pops must observe zero inversions");
     }
@@ -6284,8 +6973,8 @@ mod tests {
         // In-flight gate: producer 0's visible item must not
         // release while producer 1 holds a smaller in-flight stamp.
         let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
-        assert_eq!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty,
-                   "strict merge must hold the candidate while a smaller stamp is in flight");
+        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty),
+                "strict merge must hold the candidate while a smaller stamp is in flight");
 
         // The stalled push resolves as Full-equivalent: the
         // watermark advances to the issued stamp ("this will never
@@ -6293,8 +6982,8 @@ mod tests {
         // watermark gate still holds the candidate (producer 1's
         // empty ring has not vouched past the candidate's stamp)...
         region.publish_watermark(1, stalled_stamp);
-        assert_eq!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty,
-                   "strict watermark gate must hold until the silent producer vouches");
+        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty),
+                "strict watermark gate must hold until the silent producer vouches");
         // ...until the idle producer heartbeats its watermark past
         // the candidate.
         ring.refresh_watermark(1).unwrap();
@@ -6318,8 +7007,8 @@ mod tests {
         ring.try_send(0, &9u64.to_le_bytes()).unwrap();
 
         let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
-        assert_eq!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty,
-                   "MergeByStamp must gate on in-flight stamps too");
+        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty),
+                "MergeByStamp must gate on in-flight stamps too");
         region.publish_watermark(1, stalled); // the stall resolves
         let n = ring.try_recv(0, &mut out).unwrap();
         assert_eq!(n, STAMPED_PAYLOAD_BYTES);
@@ -6341,8 +7030,8 @@ mod tests {
 
         // Producer 0's newer item is gated on producer 1's silence.
         ring.try_send(0, &2u64.to_le_bytes()).unwrap();
-        assert_eq!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty,
-                   "strict couples release to the slowest in-use producer");
+        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty),
+                "strict couples release to the slowest in-use producer");
 
         // Clean exit: retirement saturates the slot's watermark and
         // the candidate releases - permanently, no heartbeat needed.
@@ -6366,8 +7055,8 @@ mod tests {
         let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
         ring.try_recv(0, &mut out).unwrap();
         // Consumer 1 is locked out while consumer 0 holds the lease.
-        assert_eq!(ring.try_recv(1, &mut out).unwrap_err(),
-                   RingError::NotDrainer);
+        assert!(matches!(ring.try_recv(1, &mut out).unwrap_err(),
+                         RingError::NotDrainer));
         // Voluntary release hands the drain over.
         assert!(ring.release_drainer(0).unwrap());
         let n = ring.try_recv(1, &mut out).unwrap();
@@ -6375,8 +7064,8 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 1,
                    "the new drainer continues in global stamp order");
         // And consumer 0 is now locked out in turn.
-        assert_eq!(ring.try_recv(0, &mut out).unwrap_err(),
-                   RingError::NotDrainer);
+        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(),
+                         RingError::NotDrainer));
     }
 
     #[test]
@@ -6454,7 +7143,7 @@ mod tests {
             AdaptiveRing::open(&prefix, 2, 1, 64)
                 .unwrap()
                 .with_ordering_stamps_kind(StampKind::Monotonic),
-            Err(RingError::LayoutMismatch)
+            Err(RingError::LayoutMismatch(_))
         ));
 
         let mut out = [0u8; STAMPED_PAYLOAD_BYTES];

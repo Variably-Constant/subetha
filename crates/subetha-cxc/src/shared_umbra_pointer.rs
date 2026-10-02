@@ -593,7 +593,7 @@ mod tests {
         let p_vec = tmp("compose-vec");
         let region: SharedRegion<u64> = SharedRegion::create(&p_region, 256).unwrap();
         let pointers: SharedVec<SharedUmbraPointer<u64>> =
-            SharedVec::create(&p_vec, 256).unwrap();
+            SharedVec::create(&p_vec, 256, 1).unwrap();
         for i in 0..50u64 {
             let u = SharedUmbraPointer::from_region_alloc_hash_prefix(
                 &region, i * 10,

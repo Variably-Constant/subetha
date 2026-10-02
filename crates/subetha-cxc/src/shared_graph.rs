@@ -76,19 +76,42 @@ pub struct GraphEdge<E: Copy + Default + 'static> {
     pub next_in_src_list: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum GraphError {
     Region(RegionError),
     InvalidNode,
     InvalidEdge,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map a file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for GraphError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Region(e) => write!(f, "region: {e}"),
+            Self::InvalidNode => write!(f, "the index names no live node"),
+            Self::InvalidEdge => write!(f, "the index names no live edge"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for GraphError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Region(e) => Some(e),
+            Self::IoError(e) => Some(e),
+            Self::InvalidNode | Self::InvalidEdge => None,
+        }
+    }
 }
 
 impl From<RegionError> for GraphError {
     fn from(e: RegionError) -> Self { Self::Region(e) }
 }
 impl From<std::io::Error> for GraphError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 fn nodes_path(base: &Path) -> PathBuf {
@@ -463,11 +486,11 @@ mod tests {
         let g: SharedGraph<u32, u32> = SharedGraph::create(&base, 4, 8).unwrap();
         let a = g.add_node(0).unwrap();
         let bogus = NodeIndex::<u32>::new(999);
-        assert_eq!(
+        assert!(matches!(
             g.add_edge(a, bogus, 1).err(),
             Some(GraphError::InvalidNode)
-        );
-        assert_eq!(g.add_edge(NodeIndex::NIL, a, 1).err(), Some(GraphError::InvalidNode));
+        ));
+        assert!(matches!(g.add_edge(NodeIndex::NIL, a, 1).err(), Some(GraphError::InvalidNode)));
         cleanup(&base);
     }
 

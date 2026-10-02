@@ -106,15 +106,36 @@ pub const fn topology_file_size(n_nodes: usize) -> usize {
     size_of::<TopologyHeader>() + n_nodes * n_nodes * size_of::<AtomicU64>()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum TopologyError {
     NodeIndexOutOfBounds,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for TopologyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NodeIndexOutOfBounds => write!(f, "a node index is past the map's node count"),
+            Self::LayoutMismatch(m) => write!(f, "a topology map of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TopologyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::NodeIndexOutOfBounds | Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for TopologyError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +199,8 @@ impl SharedTopologyMap {
             |ptr| unsafe {
                 Self::init_region(ptr, n_nodes, fan_out_threshold, fan_in_threshold)
             },
-            |ptr| unsafe { (*(ptr as *const TopologyHeader)).magic == TOPOLOGY_MAGIC },
+            |ptr| unsafe { (*(ptr as *const TopologyHeader)).magic },
+            TOPOLOGY_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, TopologyError::LayoutMismatch))?;
         Self::from_region(file, mmap, n_nodes)
@@ -245,9 +267,11 @@ impl SharedTopologyMap {
         n_nodes: usize,
     ) -> Result<Self, TopologyError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const TopologyHeader) };
-        if hdr.magic != TOPOLOGY_MAGIC || hdr.n_nodes != n_nodes as u32 {
-            return Err(TopologyError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, TOPOLOGY_MAGIC),
+            ("node count", u64::from(hdr.n_nodes), n_nodes as u64),
+        ])
+        .map_err(TopologyError::LayoutMismatch)?;
         Ok(Self {
             _file: file, mmap, n_nodes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
@@ -261,8 +285,13 @@ impl SharedTopologyMap {
     ) -> Result<Self, TopologyError> {
         let total = topology_file_size(expected_n_nodes);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(TopologyError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(TopologyError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_n_nodes)
@@ -490,7 +519,7 @@ mod tests {
         assert_eq!(t2.total_msgs(), 1, "attach zeroed observed edges");
         assert!(matches!(
             SharedTopologyMap::create(&p, 2),
-            Err(TopologyError::LayoutMismatch),
+            Err(TopologyError::LayoutMismatch(crate::layout::Mismatch { field: "node count", found: 4, wanted: 2 })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -548,8 +577,8 @@ mod tests {
     fn out_of_bounds_record_returns_error() {
         let p = tmp("oob");
         let t = SharedTopologyMap::create(&p, 4).unwrap();
-        assert_eq!(t.record_send(4, 0).err(), Some(TopologyError::NodeIndexOutOfBounds));
-        assert_eq!(t.record_send(0, 99).err(), Some(TopologyError::NodeIndexOutOfBounds));
+        assert!(matches!(t.record_send(4, 0).err(), Some(TopologyError::NodeIndexOutOfBounds)));
+        assert!(matches!(t.record_send(0, 99).err(), Some(TopologyError::NodeIndexOutOfBounds)));
     }
 
     #[test]

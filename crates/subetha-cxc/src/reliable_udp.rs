@@ -206,7 +206,7 @@ fn derive_epoch() -> u32 {
     ((x ^ (x >> 31)) as u32) | 1
 }
 
-/// Sender side: groups items into FEC-protected blocks and answers
+/// Sender side: groups items into FEC-protected blocks and serves
 /// ARQ retransmit requests.
 pub struct Encoder {
     k: usize,
@@ -237,7 +237,7 @@ pub struct Encoder {
     retx_sent: u64,
     retx_lo: Option<u32>,
     retx_hi: Option<u32>,
-    /// The most recent NAK this encoder answered and the block id it
+    /// The most recent NAK this encoder served and the block id it
     /// stamped on the answer. Lifetime ranges cannot say what is on the
     /// wire at this moment, which is the only thing that describes a live stall.
     last_nak_block: Option<u32>,
@@ -987,6 +987,12 @@ impl Decoder {
     /// Feed a sender heartbeat's `(send_ts, recv_ts)` pair (microseconds)
     /// to the timing estimator, so the next feedback reports the OWD
     /// trend and jitter-derived burstiness.
+    ///
+    /// # Panics
+    ///
+    /// When `recv_ts` is earlier than the previous heartbeat's, as
+    /// [`TemporalSensor::observe`] does: `recv_ts` comes from a clock that
+    /// never steps back.
     pub fn on_heartbeat(&mut self, send_ts: u64, recv_ts: u64) {
         self.temporal.observe(send_ts, recv_ts);
         // The relative one-way trip time (clock offset cancels in the Spike
@@ -1067,7 +1073,7 @@ impl Decoder {
     /// record keyed to the previous session's block-id space, and restart
     /// the delivery frontier where the new sender's ids begin.
     ///
-    /// Called only once the challenge for `epoch` has been answered.
+    /// Called only once the challenge for `epoch` has been replied to.
     pub fn adopt_epoch(&mut self, epoch: u32) {
         self.session_epoch = Some(epoch);
         self.unknown_epoch = None;
@@ -1922,11 +1928,18 @@ mod tests {
         // "rising" (2). It climbs but dips to a flat baseline periodically -
         // a clean linear rise would be indistinguishable from clock skew and
         // is removed by the skew correction, so the queue must touch baseline.
+        // Once the queue outgrows the spacing an unqueued heartbeat overtakes
+        // the queued one before it, so they are fed in arrival order.
         let mut dec = Decoder::new();
-        for i in 0..40u64 {
-            let send = i * 1000;
-            let queue = if i % 4 == 0 { 0 } else { i * 60 };
-            let recv = send + 5000 + queue;
+        let mut arrivals: Vec<(u64, u64)> = (0..40u64)
+            .map(|i| {
+                let send = i * 1000;
+                let queue = if i % 4 == 0 { 0 } else { i * 60 };
+                (send, send + 5000 + queue)
+            })
+            .collect();
+        arrivals.sort_by_key(|&(_, recv)| recv);
+        for (send, recv) in arrivals {
             dec.on_heartbeat(send, recv);
         }
         assert!(dec.owd_trend() > 0.0);

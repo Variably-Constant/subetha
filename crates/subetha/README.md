@@ -40,7 +40,7 @@ each member as a module:
 subetha = "0.6"
 ```
 
-```rust
+```rust,no_run
 use subetha::cxc::AutoIpc;
 
 let chan = AutoIpc::new("/tmp/events.bin")

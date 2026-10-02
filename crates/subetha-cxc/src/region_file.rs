@@ -39,11 +39,10 @@ pub fn create_truncated(path: &Path) -> io::Result<File> {
 /// Create a region only if nothing is there, failing with
 /// `AlreadyExists` when something is.
 ///
-/// This is the race that decides an initializer: several peers reach a
-/// path together, exactly one of them gets the file, and the losers
-/// attach and wait for it to be filled in. It has to be the file
-/// system's own exclusive create, since a check followed by a create
-/// lets two callers both believe they won.
+/// A staging region is created this way, so a staging name an earlier
+/// run left behind is never written over. It has to be the file system's
+/// own exclusive create, since a check followed by a create lets two
+/// callers both believe they hold the name.
 pub fn create_new(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).create_new(true).open(path)
 }

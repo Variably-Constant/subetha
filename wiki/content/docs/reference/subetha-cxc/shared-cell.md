@@ -51,12 +51,15 @@ Canonical doc:
 
 ## `SharedOnceCell`
 
-The one-shot init analog. Once-only initialization with
-`get_or_init`-style semantics across processes. The race is
-resolved by CAS on the state field; losers wait until the winner
-finishes initializing.
+The one-shot init analog. Once-only publication with
+`get_or_init`-style semantics across processes. A caller that finds
+the cell empty copies its value into a free slot, the header line's
+inline slot first for a value of 32 bytes or less, and one swap of the
+cell's winner word publishes the first; no caller waits on another's
+producer. `get_or_fetch` runs a producer under the cell's one fetch
+claim and returns `Fetch::Pending` to any other caller.
 
-State machine:
+The states `SharedOnceCellDyn::state` reports:
 
 ```rust,no_run
 pub const STATE_EMPTY: u8 = 0;
@@ -72,14 +75,15 @@ pub fn open(path: impl AsRef<Path>) -> Result<Self, SharedOnceError>;
 pub fn reset(path: impl AsRef<Path>) -> Result<Self, SharedOnceError>;   // truncates; re-arms the once
 ```
 
-The winning initializer writes the payload then transitions to
-`STATE_INITIALIZED`; losers spin on the state load until they see
-the transition, then read the payload. The cross-process variant
-of the in-memory busy-spin wait strategy; the parked variants are
-not portable across process boundaries (the Condvar lives in one
-process).
+Each caller copies into a slot it took with its own swap and marks
+it filled; the winner word, swapped once from zero, names the slot
+every reader reads. A slot whose copier is gone is freed by the next
+caller that needs one, and a caller waits only while every slot is
+mid-copy by a live caller.
 
-`ONCE_PAYLOAD_BYTES` caps the inline payload size. Op kinds use
+`ONCE_PAYLOAD_BYTES` caps the value's size, `ONCE_INLINE_BYTES` the
+size the header line's inline slot holds, and `ONCE_SLOTS` is the
+count of slot lines. Op kinds use
 the `cell` module: `OP_GET = 1`, `OP_SET = 2`.
 
 Canonical doc:

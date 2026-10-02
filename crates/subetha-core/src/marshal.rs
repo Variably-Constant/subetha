@@ -20,15 +20,13 @@
 //! - Round-tripping: `unmarshal(&buf)` after `marshal(&v, &mut buf)`
 //!   produces a value indistinguishable from `v` for every value `v`.
 //!
-//! # Why `unsafe`
+//! # Implementing it
 //!
-//! Correctness depends on every reachable byte of the value being
-//! position-independent across address spaces. The compiler cannot
-//! check this for arbitrary user types - a type with an inner
-//! `Box<u8>` plus a manual `marshal` impl that copies the box's
-//! *raw bytes* compiles cleanly and crashes at runtime. The trait is
-//! therefore `unsafe` to implement; the implementer asserts the
-//! contract holds.
+//! The trait is `unsafe` to implement: the implementer asserts that every
+//! byte of the marshaled form is position-independent across address
+//! spaces, which the compiler cannot check. A type holding a `Box<u8>`
+//! whose `marshal` copies the box's raw bytes compiles and crashes at
+//! runtime.
 //!
 //! # Auto-impls
 //!
@@ -39,15 +37,12 @@
 //! argument blob, a `(u32, u32)` pair) without requiring any unsafe code
 //! at the call site.
 //!
-//! # Connection to `pass_registry`
+//! # Closures across processes
 //!
-//! `subetha_cxc::pass_registry` solves the same problem (closures
-//! that need to execute in another process) at the *runtime* layer,
-//! by registering closure handlers by integer ID. `Marshal` is the
-//! *compile-time* counterpart: a closure whose captured environment
-//! reduces to a `Marshal` payload can be shipped across processes by
-//! marshaling the payload and looking up the handler by ID. Both
-//! layers cooperate to make cross-process execution byte-safe.
+//! A closure does not cross: its code is a function pointer and its
+//! captures are of any type. `subetha_cxc::pass_registry` runs closures
+//! every process registered under the same id, with their arguments
+//! serialized beside the id; it does not use `Marshal`.
 
 use core::fmt;
 

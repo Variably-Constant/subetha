@@ -9,11 +9,9 @@
 //! direct call.
 //!
 //! Both backings are mapped at construction, and a migration's flip is
-//! a single `Release` store on the control atom in the mapping.
-//!
-//! Per-op cost on a Zen+ R7 2700, measured by the `concurrent_methods`
-//! bench: within noise of a direct `SharedRing::try_push`, with family
-//! migration and profile counters in place.
+//! a single `Release` store on the control atom in the mapping. The
+//! `concurrent_methods` bench measures the per-op cost against a direct
+//! `SharedRing::try_push`.
 
 #![allow(clippy::missing_errors_doc)]
 
@@ -29,7 +27,7 @@ use std::time::Duration;
 
 use subetha_core::Marshal;
 
-use crate::adaptive_ring::{AdaptiveRing, RingShape};
+use crate::adaptive_ring::{AdaptiveRing, RingShape, UnlinkReport};
 use crate::api::{map_waker, wait_heal, ApiError};
 use crate::cross_process_waker::{CrossProcessWaker, MAX_WAITERS_DEFAULT};
 use crate::message_transport::{PassSlot, TransportError};
@@ -193,6 +191,11 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
     /// workload shape. Both backings (ring + deque) are
     /// pre-allocated; the initial shape selects which one is
     /// active at start.
+    ///
+    /// `capacity` must be a power of two of at least 2: the ring's
+    /// constructor panics on any other value, and
+    /// [`AutoIpc::capacity`](crate::api::AutoIpc::capacity) rounds up for
+    /// you.
     pub fn create(
         base_path: impl Into<PathBuf>,
         initial_shape: MmfWorkloadShape,
@@ -313,7 +316,8 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
     ///
     /// The payload cap is unchanged: `T::PAYLOAD_BYTES <= 56` was
     /// already the `AdaptiveIpc` contract (the Vyukov backing's
-    /// slot size), and the stamped slot leaves the same 56 bytes.
+    /// slot size), and the stamped slot leaves the same 56 bytes. The
+    /// capacity contract is [`create`](Self::create)'s.
     pub fn create_with_ordering(
         base_path: impl Into<PathBuf>,
         initial_shape: MmfWorkloadShape,
@@ -491,15 +495,9 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
     /// For `T = u64`, the branch monomorphizes to a direct call to
     /// [`send_u64`](Self::send_u64), guaranteeing the 8-byte
     /// stack-buffer path instead of the generic 56-byte `Marshal`
-    /// buffer. The A/B harness
-    /// (`benches/adaptive_send_specialized_ab.rs`) measures the two
-    /// paths within noise on the current toolchain (~1.05x on Zen+
-    /// R7 2700: generic 2.01 ms vs specialized 1.92 ms) - LLVM
-    /// already inlines the generic `u64` Marshal path to equivalent
-    /// code, so the branch's value is the small-buffer guarantee
-    /// across toolchains, not a separate measured win.
-    /// For other `T`, the branch monomorphizes away to the generic
-    /// path.
+    /// buffer. `benches/adaptive_send_specialized_ab.rs` compares the
+    /// two paths. For other `T`, the branch monomorphizes away to the
+    /// generic path.
     #[inline]
     pub fn send(&self, item: &T) -> Result<(), ApiError> {
         // Compile-time specialization: TypeId::of is a const fn so
@@ -590,7 +588,7 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         if items.len() >= 2
             && let Some(khl) = self.khl.as_ref()
         {
-            self.publish_batch_khl(khl, items)?;
+            self.publish_batch_khl(khl, items);
             self.record_batch_profile(items.len() as u64);
             return Ok(());
         }
@@ -598,22 +596,11 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         let mut sent = 0usize;
         while sent < items.len() {
             items[sent].marshal(&mut buf[..T::PAYLOAD_BYTES]);
-            let tag = self.control.load(Ordering::Acquire);
-            let result: Result<(), ApiError> = match tag {
-                TAG_RING => self
-                    .ring
-                    .try_send(0, &buf[..T::PAYLOAD_BYTES])
-                    .map_err(map_ring_err),
-                TAG_DEQUE => {
-                    let mut slot = PassSlot([0u8; PAYLOAD_BYTES]);
-                    slot.0[..T::PAYLOAD_BYTES]
-                        .copy_from_slice(&buf[..T::PAYLOAD_BYTES]);
-                    self.deque.push(&slot).map_err(ApiError::from)
+            match self.push_payload(&buf[..T::PAYLOAD_BYTES]) {
+                Ok(()) => {
+                    sent += 1;
+                    self.signal_consumer();
                 }
-                _ => return Err(ApiError::Transport(TransportError::Other)),
-            };
-            match result {
-                Ok(()) => sent += 1,
                 Err(ApiError::Transport(TransportError::Full)) => {
                     std::hint::spin_loop();
                 }
@@ -624,36 +611,119 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         Ok(())
     }
 
+    /// Send a run of items in order without waiting, until the queue is
+    /// full, and answer how many landed. The landed run is recorded as one
+    /// batch, the signal [`maybe_promote`](Self::maybe_promote) weighs, so
+    /// a caller that cannot afford [`send_batch`](Self::send_batch)'s spin
+    /// on a full queue still shapes the endpoint. The active tag is read
+    /// per item, so a migration that lands mid-run routes the rest to the
+    /// new backing.
+    ///
+    /// `Ok(0)` means the queue was full at the first item. An error other
+    /// than a full queue is returned when it stopped the first item; once
+    /// one or more have landed the count is returned instead, and the next
+    /// call meets the error again.
+    pub fn try_send_batch(&self, items: &[T]) -> Result<usize, ApiError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let landed = if items.len() >= 2
+            && let Some(khl) = self.khl.as_ref()
+        {
+            self.try_publish_batch_khl(khl, items)
+        } else {
+            let mut buf = [0u8; PAYLOAD_BYTES];
+            let mut sent = 0usize;
+            let mut stopped = None;
+            while sent < items.len() {
+                items[sent].marshal(&mut buf[..T::PAYLOAD_BYTES]);
+                match self.push_payload(&buf[..T::PAYLOAD_BYTES]) {
+                    Ok(()) => {
+                        sent += 1;
+                        self.signal_consumer();
+                    }
+                    Err(ApiError::Transport(TransportError::Full)) => break,
+                    Err(e) => {
+                        stopped = Some(e);
+                        break;
+                    }
+                }
+            }
+            if sent == 0
+                && let Some(e) = stopped
+            {
+                return Err(e);
+            }
+            sent
+        };
+        if landed > 0 {
+            self.record_batch_profile(landed as u64);
+        }
+        Ok(landed)
+    }
+
+    /// Push one marshaled payload onto the backing the control tag names
+    /// now, recording nothing: each caller records the profile its kind of
+    /// send owes.
+    fn push_payload(&self, payload: &[u8]) -> Result<(), ApiError> {
+        match self.control.load(Ordering::Acquire) {
+            TAG_RING => self.ring.try_send(0, payload).map_err(map_ring_err),
+            TAG_DEQUE => {
+                let mut slot = PassSlot([0u8; PAYLOAD_BYTES]);
+                slot.0[..payload.len()].copy_from_slice(payload);
+                self.deque.push(&slot).map_err(ApiError::from)
+            }
+            _ => Err(ApiError::Transport(TransportError::Other)),
+        }
+    }
+
+    /// Publish through the KHL side-backing until it is full, one slot of
+    /// `KHL_ITEMS_PER_SLOT` items per call, and answer how many landed.
+    fn try_publish_batch_khl(&self, khl: &SharedDequeKhl, items: &[T]) -> usize {
+        use crate::shared_deque_khl::{PushError, KHL_ITEMS_PER_SLOT};
+        let mut chunk = [LineItem::default(); KHL_ITEMS_PER_SLOT];
+        let mut landed = 0;
+        while landed < items.len() {
+            let n = (items.len() - landed).min(KHL_ITEMS_PER_SLOT);
+            for (j, item) in items[landed..landed + n].iter().enumerate() {
+                let mut payload = [0u8; KHPD_ITEM_BYTES];
+                item.marshal(&mut payload[..T::PAYLOAD_BYTES]);
+                chunk[j] = LineItem { payload };
+            }
+            match khl.publish_batch(&chunk[..n]) {
+                Ok(published) => {
+                    landed += published;
+                    self.signal_consumer();
+                }
+                Err(PushError::Full) => break,
+            }
+        }
+        landed
+    }
+
     /// Publish a batch through the KHL side-backing, marshaling each
     /// item into a 16-byte `LineItem` and publishing one slot
     /// (`KHL_ITEMS_PER_SLOT` items) per `publish_batch` call from a
-    /// stack array (no allocation). Spins on backpressure (a partial
-    /// publish) exactly as the per-item `send_batch` path spins on
-    /// `Full`.
-    fn publish_batch_khl(&self, khl: &SharedDequeKhl, items: &[T]) -> Result<(), ApiError> {
-        use crate::shared_deque_khl::KHL_ITEMS_PER_SLOT;
+    /// stack array (no allocation). A slot publishes whole or not at
+    /// all; one that does not fit spins until it does, exactly as the
+    /// per-item `send_batch` path spins on `Full`.
+    fn publish_batch_khl(&self, khl: &SharedDequeKhl, items: &[T]) {
+        use crate::shared_deque_khl::{PushError, KHL_ITEMS_PER_SLOT};
         let mut chunk = [LineItem::default(); KHL_ITEMS_PER_SLOT];
         let mut i = 0;
         while i < items.len() {
             let n = (items.len() - i).min(KHL_ITEMS_PER_SLOT);
-            for j in 0..n {
-                let mut lb = [0u8; KHPD_ITEM_BYTES];
-                items[i + j].marshal(&mut lb[..T::PAYLOAD_BYTES]);
-                chunk[j] = LineItem::new(&lb).map_err(|_| ApiError::PayloadTooLarge)?;
+            for (j, item) in items[i..i + n].iter().enumerate() {
+                let mut payload = [0u8; KHPD_ITEM_BYTES];
+                item.marshal(&mut payload[..T::PAYLOAD_BYTES]);
+                chunk[j] = LineItem { payload };
             }
-            let mut done = 0;
-            while done < n {
-                match khl.publish_batch(&chunk[done..n]) {
-                    Ok(c) => done += c,
-                    Err(_) => return Err(ApiError::Transport(TransportError::Other)),
-                }
-                if done < n {
-                    std::hint::spin_loop();
-                }
+            while let Err(PushError::Full) = khl.publish_batch(&chunk[..n]) {
+                std::hint::spin_loop();
             }
+            self.signal_consumer();
             i += n;
         }
-        Ok(())
     }
 
     /// Record a batch in the profile counters and the shape filter.
@@ -763,7 +833,7 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
                 // another reason is the transport's error.
                 Err(crate::shared_ring::RingError::Empty) => Ok(None),
                 Err(refused) => {
-                    debug_assert!(refused != crate::shared_ring::RingError::Empty);
+                    debug_assert!(!matches!(refused, crate::shared_ring::RingError::Empty));
                     Err(ApiError::Transport(TransportError::Other))
                 }
             },
@@ -1037,46 +1107,37 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
     }
 }
 
-/// Remove one of the files an endpoint laid out. A file a peer already
-/// removed reads as absent and is fine; any other refusal is a file left
-/// behind, reported because a Drop has no caller to hand it to.
-fn remove_laid_out(path: &Path) {
-    match crate::region_file::remove(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("subetha: adaptive ipc file {} not removed: {e}", path.display()),
+/// Remove every file an endpoint at `base_path` lays out: the control
+/// flag, the pin generation, the deque, the KHL side path and every file
+/// of the ring, whose per-producer pairs are counted from the ring's peer
+/// directory with `max_producers` as the floor, as
+/// [`AdaptiveRing::unlink`] counts them. An endpoint removes its own files
+/// when it drops; this is for a process that ended without dropping one.
+/// A missing file is counted, not an error; a refusal is counted and the
+/// first one is named. An endpoint still open keeps its mappings until it
+/// drops.
+pub fn unlink(base_path: impl AsRef<Path>, max_producers: usize) -> UnlinkReport {
+    let base = base_path.as_ref();
+    let mut report = AdaptiveRing::unlink(ring_path_prefix_for(base), max_producers);
+    for path in [deque_path_for(base), control_path_for(base), pingen_path_for(base), khl_path_for(base)] {
+        report.remove(path);
     }
+    report
 }
 
 impl<T: Marshal + Copy + 'static> Drop for AdaptiveIpc<T> {
     fn drop(&mut self) {
-        remove_laid_out(&deque_path_for(&self.base_path));
-        remove_laid_out(&control_path_for(&self.base_path));
-        remove_laid_out(&pingen_path_for(&self.base_path));
-        if self.khl.is_some() {
-            remove_laid_out(&khl_path_for(&self.base_path));
-        }
-
-        // AdaptiveRing's file-backed constructor lays its files out
-        // as: `{prefix}.spsc.bin`, `{prefix}.mpsc.{i}.bin`,
-        // `{prefix}.mpmc.{i}.bin`, `{prefix}.vyukov.bin`. Mirror that
-        // here so cleanup is exhaustive.
-        let ring_prefix = ring_path_prefix_for(&self.base_path);
-        let max_producers = self.ring.max_producers();
-        remove_laid_out(&with_suffix(&ring_prefix, ".spsc.bin"));
-        remove_laid_out(&with_suffix(&ring_prefix, ".vyukov.bin"));
-        remove_laid_out(&with_suffix(&ring_prefix, ".ordering.bin"));
-        for i in 0..max_producers {
-            remove_laid_out(&with_suffix(&ring_prefix, &format!(".mpsc.{i}.bin")));
-            remove_laid_out(&with_suffix(&ring_prefix, &format!(".mpmc.{i}.bin")));
+        let report = unlink(&self.base_path, self.ring.max_producers());
+        // A Drop has no caller to hand a refusal to, so a file left behind
+        // is reported here.
+        if let Some((path, kind, text)) = &report.first_failure {
+            eprintln!(
+                "subetha: {} adaptive ipc file(s) not removed, the first {}: {kind:?} {text}",
+                report.failed,
+                path.display()
+            );
         }
     }
-}
-
-fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
-    let mut s = base.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
 }
 
 fn map_ring_err(e: crate::shared_ring::RingError) -> ApiError {
@@ -1090,6 +1151,8 @@ fn map_ring_err(e: crate::shared_ring::RingError) -> ApiError {
         crate::shared_ring::RingError::PayloadTooLarge => {
             ApiError::Transport(TransportError::PayloadTooLarge)
         }
+        crate::shared_ring::RingError::IoError(e) => ApiError::Io(e),
+        crate::shared_ring::RingError::LayoutMismatch(m) => ApiError::Io(m.into()),
         _ => ApiError::Transport(TransportError::Other),
     }
 }
@@ -1891,5 +1954,89 @@ mod tests {
         assert!(sidecar.promotions_triggered() >= 1,
                 "sidecar should have recorded at least one promotion");
         sidecar.shutdown();
+    }
+
+    /// Every item of the endpoint in the order a receiver takes them, until
+    /// it reads empty.
+    fn drain<T: Marshal + Copy + 'static>(ipc: &AdaptiveIpc<T>) -> Vec<T> {
+        let mut got = Vec::new();
+        loop {
+            match ipc.recv() {
+                Ok(v) => got.push(v),
+                Err(ApiError::Transport(TransportError::Empty)) => return got,
+                Err(e) => panic!("a receive failed: {e:?}"),
+            }
+        }
+    }
+
+    /// A run sent without waiting stops at a full queue, answers how many
+    /// landed, records that many as one batch, and sends nothing to a
+    /// queue already full; the per-item path and the KHL side path both
+    /// behave so.
+    #[test]
+    fn try_send_batch_stops_at_a_full_queue_and_records_what_landed() {
+        let shape = MmfWorkloadShape::StreamingMpmc { n_producers: 1, n_consumers: 1 };
+
+        let ipc: AdaptiveIpc<Big32> = AdaptiveIpc::create(tmp("try_batch_big"), shape, 4, 1).expect("create");
+        assert!(ipc.khl.is_none());
+        let batch: Vec<Big32> = (0..10u8).map(|i| Big32([i; 32])).collect();
+        let landed = ipc.try_send_batch(&batch).expect("a run into an empty queue");
+        assert!(landed > 0 && landed < batch.len(), "a queue of four takes part of ten, took {landed}");
+        let snap = ipc.profile_snapshot();
+        assert_eq!((snap.batch_sends, snap.batch_size_sum), (1, landed as u64));
+        assert_eq!(ipc.try_send_batch(&batch).expect("a run into a full queue"), 0);
+        assert_eq!(ipc.profile_snapshot().batch_sends, 1, "nothing landed, so no batch is recorded");
+        assert_eq!(drain(&ipc), batch[..landed].to_vec());
+
+        let ipc: AdaptiveIpc<u64> = AdaptiveIpc::create(tmp("try_batch_khl"), shape, 4, 1).expect("create");
+        assert!(ipc.khl.is_some());
+        let run: Vec<u64> = (0..30).collect();
+        let landed = ipc.try_send_batch(&run).expect("a run into an empty side path");
+        assert_eq!(landed, 12, "four slots of three items");
+        assert_eq!(ipc.profile_snapshot().batch_size_sum, 12);
+        assert_eq!(ipc.try_send_batch(&run).expect("a run into a full side path"), 0);
+        assert_eq!(drain(&ipc), run[..12].to_vec());
+    }
+
+    /// A batch into a full KHL side path waits for room rather than
+    /// failing, and lands once a receive makes some.
+    #[test]
+    fn send_batch_waits_for_room_on_a_full_side_path() {
+        let shape = MmfWorkloadShape::StreamingMpmc { n_producers: 1, n_consumers: 1 };
+        let ipc: Arc<AdaptiveIpc<u64>> =
+            Arc::new(AdaptiveIpc::create(tmp("khl_full"), shape, 4, 1).expect("create"));
+        let run: Vec<u64> = (0..30).collect();
+        assert_eq!(ipc.try_send_batch(&run).expect("fill the side path"), 12);
+        let sender = {
+            let ipc = Arc::clone(&ipc);
+            std::thread::spawn(move || ipc.send_batch(&[100, 101]))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!sender.is_finished(), "a full side path holds the batch rather than failing it");
+        for _ in 0..3 {
+            ipc.recv().expect("a held item");
+        }
+        sender.join().expect("the sender ends").expect("the batch lands once there is room");
+    }
+
+    /// An endpoint removes every file it laid out when it drops, so a
+    /// folder that held only its files is empty afterward.
+    #[test]
+    fn a_dropped_endpoint_leaves_none_of_its_files() {
+        let dir = tmp("files");
+        std::fs::create_dir(&dir).expect("a folder of the test's own");
+        let base = dir.join("queue");
+        let shape = MmfWorkloadShape::StreamingMpmc { n_producers: 1, n_consumers: 1 };
+        let ipc: AdaptiveIpc<u64> =
+            AdaptiveIpc::create_with_ordering(&base, shape, 64, 1, QosOrdering::PerProducer, None)
+                .expect("create");
+        ipc.send(&1).expect("send");
+        drop(ipc);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the folder lists")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "files left behind: {left:?}");
+        std::fs::remove_dir(&dir).expect("the folder goes");
     }
 }

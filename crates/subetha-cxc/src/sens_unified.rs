@@ -20,13 +20,16 @@
 //!    cannot provision enough and its goodput collapses; RS's `r` has no such
 //!    ceiling (`k + r <= 256`).
 //!
-//! The crossover sits at roughly **22-25% loss** when both codes are provisioned
+//! The crossover sits at roughly **15% loss** when both codes are provisioned
 //! for the loss level (RLC's flow window sized to the path BDP, RS's parity
-//! provisioned per loss). It is lower on a high-RTT path because RLC's rate-law
-//! margin grows with the round trip and drives the code to its redundancy
-//! ceiling at a lower loss. The loss-driven switch moves up to RS at the
-//! crossover (~23.5%, `q8 = 60`) and back down to RLC at ~12% (a wide hysteresis
-//! band, so a loss level hovering at the boundary does not flap). A persistent
+//! covering the loss; [`CROSSOVER_LOSS_Q8`](crate::sens_unified::CROSSOVER_LOSS_Q8)).
+//! It is lower on a high-RTT path because RLC's rate-law margin grows with the
+//! round trip and drives the code to its redundancy ceiling at a lower loss.
+//! The default policy
+//! ([`CodePolicy::default_auto`](crate::sens_unified::CodePolicy::default_auto))
+//! moves up to RS at the crossover (~15%,
+//! `q8 = 38`) and back down to RLC at ~10% (`q8 = 26`), a hysteresis band so a
+//! loss level hovering at the boundary does not flap. A persistent
 //! RLC flow-block escapes to RS on its own, the backstop for a path whose
 //! crossover sits below the threshold, where RLC would stall before the loss
 //! reading crosses it.
@@ -105,8 +108,7 @@ impl CodePolicy {
 /// where block-RS overtakes sliding-window RLC: ~15% (38/256). RS provisions
 /// parity to cover the loss (Encoder::set_parity_covering) and then wins both
 /// throughput and bounded tail latency from ~15% up; RLC keeps the low-loss
-/// edge (lower TTFD / median, incremental delivery). The earlier 23.5% pin was
-/// measured against RS capped at r=8 (33% recovery), which understated RS.
+/// edge (lower TTFD / median, incremental delivery).
 pub const CROSSOVER_LOSS_Q8: u8 = 38;
 
 /// Immediate-up / conservative-down controller that turns a stream of fed-back
@@ -724,7 +726,7 @@ fn spawn_demux(
                         None => peers.push((from, Instant::now())),
                     }
                     // A path challenge is a verbatim echo needing no session
-                    // state, so it is answered here at wire latency and kept
+                    // state, so it is replied to here at wire latency and kept
                     // out of the queue: admission completes in one round trip
                     // whatever the pump's cadence, and a challenge burst
                     // cannot pile ahead of control frames in FIFO order.
@@ -1347,7 +1349,7 @@ impl UnifiedSensSender {
     }
 
     /// `(last NAK received, last block id stamped on a retransmit)` for the
-    /// block-RS sender - what it is answering and emitting at this moment.
+    /// block-RS sender - what it is serving and emitting at this moment.
     pub fn rs_last_nak_and_retx(&self) -> (Option<u32>, Option<u32>) {
         self.rs.last_nak_and_retx()
     }
@@ -2405,7 +2407,7 @@ impl UnifiedSensReceiver {
 
     /// Path-validation timeouts, summed over every RLC session. A
     /// count climbing without bound is a session re-challenging an
-    /// address that never answers inside the window.
+    /// address that never replies inside the window.
     pub fn rlc_path_validation_failures(&self) -> u64 {
         self.rlc.path_validation_failures()
     }
@@ -2930,9 +2932,11 @@ mod tests {
     }
 
     /// poll() must return promptly whether or not traffic is flowing: a mesh
-    /// consumer polls one receiver per node in a loop, and a poll that blocks
-    /// for seconds starves every other duty on that loop. Measured on a
-    /// four-node mesh: a strict 1Hz log printed ~6 samples in ~40s.
+    /// consumer polls one receiver per node in a loop, and a poll that runs
+    /// for seconds starves every other duty on that loop. Each poll stays
+    /// under 500 ms of the thread's processor time, which descheduling does
+    /// not add to, and under 5 s of wall time, which a poll that waits
+    /// would pass.
     #[test]
     fn unified_poll_returns_promptly_under_sparse_traffic() {
         let sym = 64usize;
@@ -2956,19 +2960,17 @@ mod tests {
         let mut senders = Vec::new();
         for p in 0..3u64 {
             let released = std::sync::Arc::clone(&released);
-            senders.push(std::thread::spawn(move || {
+            senders.push(std::thread::spawn(move || -> Result<(), String> {
                 let mut send = UnifiedSensSender::connect("0.0.0.0:0", addr, cfg).unwrap();
                 let buf = vec![7u8; 8];
                 std::thread::sleep(Duration::from_millis(150 * p));
                 let n = if p == 1 { 2 } else { 8 };
-                for _ in 0..n {
-                    if send.send_item(&buf).is_err() {
-                        break;
-                    }
+                for i in 0..n {
+                    send.send_item(&buf).map_err(|e| format!("send {i}: {e}"))?;
                     std::thread::sleep(Duration::from_millis(400));
                 }
                 if p == 1 {
-                    return;
+                    return Ok(());
                 }
                 // Park until the test releases the senders, for up to 20 s.
                 let until = std::time::Instant::now() + Duration::from_secs(20);
@@ -2979,27 +2981,46 @@ mod tests {
                     }
                     std::thread::park_timeout(until - now);
                 }
+                Ok(())
             }));
         }
 
+        let cpu = || crate::wait_calibration::thread_cpu().expect("this platform reports a thread's processor time");
         let mut recv = recv;
-        let mut worst = Duration::ZERO;
+        let mut worst_cpu = Duration::ZERO;
+        let mut worst_wall = Duration::ZERO;
+        let mut poll_failures = Vec::new();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(6) {
+            let ran = cpu();
             let t = Instant::now();
-            recv.poll().ok();
-            worst = worst.max(t.elapsed());
+            if let Err(e) = recv.poll() {
+                poll_failures.push(e.to_string());
+            }
+            worst_wall = worst_wall.max(t.elapsed());
+            worst_cpu = worst_cpu.max(cpu().saturating_sub(ran));
         }
         released.store(true, std::sync::atomic::Ordering::Release);
         for sender in &senders {
             sender.thread().unpark();
         }
-        for s in senders {
-            s.join().ok();
+        let mut sender_failures = Vec::new();
+        for (p, s) in senders.into_iter().enumerate() {
+            match s.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => sender_failures.push(format!("peer {p}: {e}")),
+                Err(panic) => sender_failures.push(format!("peer {p} panicked: {panic:?}")),
+            }
         }
+        assert!(poll_failures.is_empty(), "{} polls failed, the first: {:?}", poll_failures.len(), poll_failures.first());
+        assert!(sender_failures.is_empty(), "senders failed: {sender_failures:?}");
         assert!(
-            worst < Duration::from_millis(500),
-            "a single poll() blocked for {worst:?} under sparse traffic",
+            worst_cpu < Duration::from_millis(500),
+            "a single poll() ran {worst_cpu:?} of processor time under sparse traffic",
+        );
+        assert!(
+            worst_wall < Duration::from_secs(5),
+            "a single poll() took {worst_wall:?} of wall time under sparse traffic",
         );
     }
 

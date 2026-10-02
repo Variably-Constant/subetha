@@ -3,16 +3,16 @@
 //! A write path in the shared maps, typed and raw, calls [`pause_point`]
 //! where a test needs to stop it: an update or a remove once it has
 //! matched its key and before its write lands, a compare_exchange once its
-//! hash has matched and before it takes the slot's lock. The region
-//! election calls it between its look at the region and its first marker
-//! create. A thread a test has stopped there waits until the test releases
-//! it, so the test can run a competing operation inside that window and
-//! read what it did.
+//! hash has matched and before it takes the slot's lock. Publishing a
+//! region calls it between building its staging region and linking it
+//! into place. A thread a test has stopped there waits until the test
+//! releases it, so the test can run a competing operation inside that
+//! window and read what it did.
 //!
-//! The election's marker create can also be armed, with
+//! The link that publishes a region can also be armed, with
 //! [`refuse_next_create`], to be refused the way a create racing the
-//! marker's removal is refused by the file system, which a test cannot
-//! make the file system do on cue.
+//! removal of the same name is refused by the file system, which a test
+//! cannot make the file system do on cue.
 //!
 //! The next wake window a thread runs can be armed, with
 //! [`hold_next_waiter`], to keep its waiter from reporting ready for a
@@ -68,9 +68,9 @@ pub(crate) fn take_waiter_hold() -> Option<Duration> {
     WAITER_HOLD.with(|armed| armed.take())
 }
 
-/// Arms this thread's next marker create in the region election to be
-/// refused with `PermissionDenied`, the answer a create that races a
-/// removal of the same name gets.
+/// Arms this thread's next link of a region into place to be refused with
+/// `PermissionDenied`, the answer a create that races a removal of the
+/// same name gets.
 pub(crate) fn refuse_next_create() {
     REFUSE_CREATE.with(|armed| armed.set(true));
 }
@@ -97,7 +97,7 @@ impl Pause {
     /// point: false when it finished, or the time passed, without reaching
     /// one. A loaded host can leave a thread it has just started unrun for
     /// longer than [`PARK`], so reaching the point is waited for as a lost
-    /// wake is; one that finishes without reaching it answers at once.
+    /// wake is; one that finishes without reaching it returns at once.
     fn reached<T>(&self, armed: &JoinHandle<T>) -> bool {
         let deadline = Instant::now() + LOST;
         while !self.reached.load(Ordering::SeqCst) {

@@ -128,7 +128,7 @@ fn place(region: Result<FrameRegion, RingError>, mode: u32, out: *mut subetha_ha
 /// bytes: an empty one is initialized when the file does not exist, an
 /// existing one is attached with its allocated blocks and free list in
 /// place, so a late joiner never wipes what a producer already filled. A
-/// file built with another geometry is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// file built with another geometry is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn subetha_frame_region_create(
 }
 
 /// Attach to the region another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

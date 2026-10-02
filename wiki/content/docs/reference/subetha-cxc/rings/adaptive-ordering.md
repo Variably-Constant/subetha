@@ -164,9 +164,9 @@ With M concurrent consumers, "global FIFO delivery" is meaningless
 downstream - two concurrent pops race regardless of pop order - so
 merge mode implies one active drainer. On rings with
 `max_consumers > 1` the merge pop auto-acquires a drainer lease in
-the ordering header (the [`OwnerLease`](../../ownership-types/owner-lease/)
-claim protocol embedded in the region so every locale gets it):
-losers get `RingError::NotDrainer` and back off; a dead drainer
+the ordering header (a claim, a heartbeat and a grace period, as a
+[leader election](../../ownership-types/shared-leader-election/) has,
+embedded in the region so every locale gets it): losers get `RingError::NotDrainer` and back off; a dead drainer
 becomes preemptible after `DRAINER_GRACE_EPOCHS` missed heartbeats
 (the QoS sidecar ticks the epoch each scan). Multi-consumer callers
 that want exact pop-sequence semantics keep the Vyukov morph path.

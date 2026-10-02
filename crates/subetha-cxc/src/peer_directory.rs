@@ -79,7 +79,10 @@ struct DirHeader {
     published: AtomicU32,
     active_producers: AtomicU32,
     active_consumers: AtomicU32,
-    _pad: u32,
+    /// One bit per ring shape any handle has moved to or pushed into, so
+    /// every handle's consumer walks a backing another handle filled. Zero
+    /// in a directory a version without it laid out, which never sets it.
+    walked: AtomicU32,
 }
 
 const OFF_P_BITMAP: usize = std::mem::size_of::<DirHeader>();
@@ -157,8 +160,9 @@ impl PeerDirectory {
             |ptr| unsafe { init_dir_layout(ptr) },
             |ptr| {
                 let header = unsafe { &*(ptr as *const DirHeader) };
-                header.magic.load(AtomOrd::Acquire) == DIR_MAGIC
+                u64::from(header.magic.load(AtomOrd::Acquire))
             },
+            u64::from(DIR_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         let raw_ptr = mmap.as_mut_ptr();
@@ -171,7 +175,7 @@ impl PeerDirectory {
         let total = peer_directory_size();
         let (file, mut mmap) =
             crate::mmf_attach::reset(path.as_ref(), total, |ptr| unsafe { init_dir_layout(ptr) })
-                .map_err(|e| RingError::IoError(e.kind()))?;
+                .map_err(RingError::IoError)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self { _backing: DirBacking::File(file, mmap), raw_ptr })
     }
@@ -181,13 +185,23 @@ impl PeerDirectory {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RingError> {
         let total = peer_directory_size();
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < total {
-            return Err(RingError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let header = unsafe { &*(mmap.as_ptr() as *const DirHeader) };
-        if header.magic.load(AtomOrd::Acquire) != DIR_MAGIC {
-            return Err(RingError::LayoutMismatch);
+        let magic = header.magic.load(AtomOrd::Acquire);
+        if magic != DIR_MAGIC {
+            return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                u64::from(magic),
+                u64::from(DIR_MAGIC),
+            )));
         }
         let raw_ptr = mmap.as_ptr() as *mut u8;
         Ok(Self { _backing: DirBacking::File(file, mmap), raw_ptr })
@@ -228,7 +242,7 @@ impl PeerDirectory {
     ) -> Result<Self, RingError> {
         let shm = crate::shm_file::ShmFile::create_or_open_named_secured(
             name, peer_directory_size(), namespace, sddl,
-        ).map_err(|e| RingError::IoError(e.kind()))?;
+        ).map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         Self::from_shm(shm)
     }
 
@@ -243,7 +257,7 @@ impl PeerDirectory {
     ) -> Result<Self, RingError> {
         let shm = crate::shm_file::ShmFile::create_named_secured(
             name, peer_directory_size(), namespace, sddl,
-        ).map_err(|e| RingError::IoError(e.kind()))?;
+        ).map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         Self::from_shm(shm)
     }
 
@@ -259,35 +273,55 @@ impl PeerDirectory {
     ) -> Result<Self, RingError> {
         let shm = crate::shm_file::ShmFile::open_named_secured(
             name, peer_directory_size(), namespace, sddl,
-        ).map_err(|e| RingError::IoError(e.kind()))?;
+        ).map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         Self::from_shm(shm)
     }
 
-    /// Lay the directory out when its magic is absent, or wait for the
-    /// handle that is laying it out, whichever side reached it first.
+    /// Lay the directory out, or finish a layout another handle began, so
+    /// it is published either way. Every handle swaps each ring's owner
+    /// word from zero to unowned and then the magic from zero, and none
+    /// waits on another: the rest of a fresh region already reads as an
+    /// empty directory, and the first swap of the magic publishes it. An
+    /// owner word never reads zero once laid out, since its pending half
+    /// is unowned or a consumer other than its owner, so a late swap from
+    /// zero changes no claim made since. A magic other than this layout's
+    /// is another layout's, refused as a mismatch before anything is
+    /// written.
     fn from_shm(mut shm: crate::shm_file::ShmFile) -> Result<Self, RingError> {
         if shm.len() < peer_directory_size() {
-            return Err(RingError::LayoutMismatch);
+            return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                shm.len() as u64,
+                peer_directory_size() as u64,
+            )));
         }
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         let dir = Self { _backing: DirBacking::Shm(shm), raw_ptr };
-        let header = dir.header();
-        if header.magic
-            .compare_exchange(0, 1, AtomOrd::AcqRel, AtomOrd::Acquire)
-            .is_ok()
-        {
-            // We won the init race: full layout write, then publish
-            // the real magic (attachers spin below until it lands).
-            unsafe { init_dir_layout(raw_ptr) };
-        } else {
-            let mut spins = 0u32;
-            while dir.header().magic.load(AtomOrd::Acquire) != DIR_MAGIC {
-                std::hint::spin_loop();
-                spins += 1;
-                if spins > 100_000_000 {
-                    return Err(RingError::LayoutMismatch);
+        let magic = &dir.header().magic;
+        let mismatch = |found: u32| {
+            Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                u64::from(found),
+                u64::from(DIR_MAGIC),
+            )))
+        };
+        match magic.load(AtomOrd::Acquire) {
+            DIR_MAGIC => {}
+            0 => {
+                let unowned = pack_owner(OWNER_NONE, OWNER_NONE);
+                for ring in 0..PRODUCER_SLOT_CEILING {
+                    if let Err(found) =
+                        dir.owner_word(ring).compare_exchange(0, unowned, AtomOrd::AcqRel, AtomOrd::Acquire)
+                    {
+                        debug_assert_ne!(found, 0, "a swap from zero lost only to a word laid out");
+                    }
+                }
+                match magic.compare_exchange(0, DIR_MAGIC, AtomOrd::AcqRel, AtomOrd::Acquire) {
+                    Ok(_) | Err(DIR_MAGIC) => {}
+                    Err(found) => return mismatch(found),
                 }
             }
+            found => return mismatch(found),
         }
         Ok(dir)
     }
@@ -346,6 +380,18 @@ impl PeerDirectory {
         self.header().published.load(AtomOrd::Acquire) as usize
     }
 
+    /// Record that a handle has moved to or pushed into each ring shape
+    /// whose bit is set in `shapes`.
+    pub(crate) fn mark_walked(&self, shapes: u8) {
+        self.header().walked.fetch_or(u32::from(shapes), AtomOrd::AcqRel);
+    }
+
+    /// The ring shapes any handle has marked with
+    /// [`mark_walked`](Self::mark_walked), one bit each.
+    pub(crate) fn walked(&self) -> u8 {
+        self.header().walked.load(AtomOrd::Acquire) as u8
+    }
+
     /// Advance the published-ring count to `to` after creating the
     /// backing files for every slot below it. Monotone max, so
     /// concurrent growers publishing different highs converge.
@@ -382,13 +428,13 @@ impl PeerDirectory {
             self.header().active_producers.fetch_sub(1, AtomOrd::AcqRel);
             return None;
         };
-        self.producer_pid_word(slot).store(std::process::id() as u64, AtomOrd::Release);
+        self.producer_pid_word(slot).store(crate::process_identity::current(), AtomOrd::Release);
         self.bump_epoch();
         Some(slot)
     }
 
     /// Claim the producer slot `slot` in particular, for a caller that
-    /// carries a producer's id from one ring to another. Answers whether
+    /// carries a producer's id from one ring to another. Returns whether
     /// this call claimed it: a slot already held stays with its holder.
     /// Counted before the bit for the reason
     /// [`claim_producer_slot`](Self::claim_producer_slot) gives.
@@ -401,7 +447,7 @@ impl PeerDirectory {
             self.header().active_producers.fetch_sub(1, AtomOrd::AcqRel);
             return false;
         }
-        self.producer_pid_word(slot).store(std::process::id() as u64, AtomOrd::Release);
+        self.producer_pid_word(slot).store(crate::process_identity::current(), AtomOrd::Release);
         self.bump_epoch();
         true
     }
@@ -424,16 +470,17 @@ impl PeerDirectory {
     }
 
     /// Release every peer slot whose recorded process is gone
-    /// (crashed / exited without unregistering). Called from the
-    /// topology sync slow path only - it probes at most one pid per
-    /// claimed slot. Rings owned by reaped consumer slots become
-    /// claimable via the normal takeover / claim paths.
+    /// (crashed / exited without unregistering), judged by its pid and the
+    /// start its slot recorded, so a pid the system has handed to another
+    /// process reads as gone. Called from the topology sync slow path only,
+    /// as it probes at most one pid per claimed slot. Rings owned by reaped
+    /// consumer slots become claimable via the normal takeover / claim
+    /// paths.
     pub fn reap_dead_peers(&self) {
+        let me = crate::process_identity::current();
         for slot in self.claimed_slots(OFF_P_BITMAP, P_WORDS) {
             let pid = self.producer_pid_word(slot).load(AtomOrd::Acquire);
-            if names_a_process(pid) && pid != std::process::id() as u64
-                && !process_alive(pid as u32)
-            {
+            if names_a_process(pid) && pid != me && crate::process_identity::holder_gone(pid) {
                 #[cfg(debug_assertions)]
                 crate::ring_trace::note(
                     crate::ring_trace::What::ReapedProducer,
@@ -446,9 +493,7 @@ impl PeerDirectory {
         }
         for slot in self.claimed_slots(OFF_C_BITMAP, C_WORDS) {
             let pid = self.pid_word(slot).load(AtomOrd::Acquire);
-            if names_a_process(pid) && pid != std::process::id() as u64
-                && !process_alive(pid as u32)
-            {
+            if names_a_process(pid) && pid != me && crate::process_identity::holder_gone(pid) {
                 #[cfg(debug_assertions)]
                 crate::ring_trace::note(
                     crate::ring_trace::What::Reaped,
@@ -509,14 +554,14 @@ impl PeerDirectory {
             self.header().active_consumers.fetch_sub(1, AtomOrd::AcqRel);
             return None;
         };
-        self.pid_word(slot).store(std::process::id() as u64, AtomOrd::Release);
+        self.pid_word(slot).store(crate::process_identity::current(), AtomOrd::Release);
         self.bump_epoch();
         Some(slot)
     }
 
     /// Claim the consumer slot `slot` in particular, as
     /// [`claim_producer_slot_at`](Self::claim_producer_slot_at) claims a
-    /// producer slot. Answers whether this call claimed it.
+    /// producer slot. Returns whether this call claimed it.
     pub(crate) fn claim_consumer_slot_at(&self, slot: usize) -> bool {
         if slot >= CONSUMER_SLOT_CEILING {
             return false;
@@ -526,7 +571,7 @@ impl PeerDirectory {
             self.header().active_consumers.fetch_sub(1, AtomOrd::AcqRel);
             return false;
         }
-        self.pid_word(slot).store(std::process::id() as u64, AtomOrd::Release);
+        self.pid_word(slot).store(crate::process_identity::current(), AtomOrd::Release);
         self.bump_epoch();
         true
     }
@@ -682,7 +727,7 @@ impl PeerDirectory {
             if !self.consumer_slot_claimed(slot) {
                 return false;
             }
-            if pid == std::process::id() as u64 || pid == 0 || process_alive(pid as u32) {
+            if pid == crate::process_identity::current() || pid == 0 || !crate::process_identity::holder_gone(pid) {
                 return false;
             }
         }
@@ -701,20 +746,20 @@ impl PeerDirectory {
         swapped
     }
 
+    /// Set the first clear bit of the bitmap at `base` and return its slot.
+    /// The bit is or-ed in, so another bit changing in the same word cannot
+    /// fail the claim; a bit another claimant set first moves this one on.
     fn claim_bit(&self, base: usize, words: usize) -> Option<usize> {
         for w in 0..words {
             let word = self.bitmap_word(base, w);
             let mut cur = word.load(AtomOrd::Acquire);
-            loop {
-                if cur == u64::MAX {
-                    break; // word full; next word
+            while cur != u64::MAX {
+                let mask = 1u64 << (!cur).trailing_zeros();
+                let prev = word.fetch_or(mask, AtomOrd::AcqRel);
+                if prev & mask == 0 {
+                    return Some(w * 64 + mask.trailing_zeros() as usize);
                 }
-                let bit = (!cur).trailing_zeros() as usize;
-                match word.compare_exchange(cur, cur | (1u64 << bit),
-                                            AtomOrd::AcqRel, AtomOrd::Acquire) {
-                    Ok(_) => return Some(w * 64 + bit),
-                    Err(actual) => cur = actual,
-                }
+                cur = prev | mask;
             }
         }
         None
@@ -759,7 +804,7 @@ fn names_a_process(pid: u64) -> bool {
 pub(crate) fn process_alive(pid: u32) -> bool {
     // A value that does not fit a positive pid names no process. Passed
     // to kill as it stands, u32::MAX is -1, which names every process the
-    // caller may signal and so answers alive, and a zero names the
+    // caller may signal and so reads as alive, and a zero names the
     // caller's own group; either would keep a corrupt slot forever.
     let pid = match libc::pid_t::try_from(pid) {
         Ok(p) if p > 0 => p,
@@ -790,6 +835,88 @@ pub(crate) fn process_alive(pid: u32) -> bool {
         CloseHandle(handle);
         ok != 0 && code == STILL_ACTIVE as u32
     }
+}
+
+/// This process's id once [`current_pid`] has cached it, zero until then.
+static CURRENT_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Where registering the fork handler that clears [`CURRENT_PID`] stands:
+/// not started, under way, done, or refused by the system.
+#[cfg(unix)]
+static PID_HANDLER: AtomicU32 = AtomicU32::new(PID_HANDLER_NONE);
+#[cfg(unix)]
+const PID_HANDLER_NONE: u32 = 0;
+#[cfg(unix)]
+const PID_HANDLER_PENDING: u32 = 1;
+#[cfg(unix)]
+const PID_HANDLER_READY: u32 = 2;
+#[cfg(unix)]
+const PID_HANDLER_REFUSED: u32 = 3;
+
+/// This process's id, from the operating system the first time and from a
+/// cache after that, so a path that stamps its pid on every operation
+/// makes no system call for it (Linux's `getpid` is one). A forked child
+/// starts with the cache cleared by a fork handler, and nothing is cached
+/// until that handler is in place, so a child never returns its parent's
+/// id.
+#[inline]
+pub(crate) fn current_pid() -> u32 {
+    let cached = CURRENT_PID.load(AtomOrd::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    current_pid_uncached()
+}
+
+/// [`current_pid`] while nothing is cached: the id from the operating
+/// system, cached once the fork handler is in place.
+#[cold]
+#[inline(never)]
+fn current_pid_uncached() -> u32 {
+    let pid = std::process::id();
+    if pid_handler_ready() {
+        CURRENT_PID.store(pid, AtomOrd::Relaxed);
+    }
+    pid
+}
+
+/// The pid [`current_pid`] has cached, or zero, which no process has, while
+/// nothing is cached: before the first call, and in a forked child until
+/// its first. One load, for a check that matches a stored pid and sends
+/// any miss to a path that asks [`current_pid`].
+#[inline(always)]
+pub(crate) fn cached_pid() -> u32 {
+    CURRENT_PID.load(AtomOrd::Relaxed)
+}
+
+/// Whether forked children clear the cached pid, registering the handler
+/// that does so on the first call. Callers racing the first call do not
+/// wait on it: each is told no, and caches nothing, until it is done.
+#[cfg(unix)]
+fn pid_handler_ready() -> bool {
+    unsafe extern "C" fn clear_in_child() {
+        CURRENT_PID.store(0, AtomOrd::Relaxed);
+        crate::process_identity::clear_cached();
+        crate::list_core::forget_this_run();
+    }
+    match PID_HANDLER.compare_exchange(PID_HANDLER_NONE, PID_HANDLER_PENDING, AtomOrd::AcqRel, AtomOrd::Acquire) {
+        Ok(_) => {
+            // SAFETY: the handler only stores to atomics and to a thread-local
+            // cell with no destructor, which is safe in a child between fork
+            // and exec.
+            let rc = unsafe { libc::pthread_atfork(None, None, Some(clear_in_child)) };
+            let stood = if rc == 0 { PID_HANDLER_READY } else { PID_HANDLER_REFUSED };
+            PID_HANDLER.store(stood, AtomOrd::Release);
+            stood == PID_HANDLER_READY
+        }
+        Err(stood) => stood == PID_HANDLER_READY,
+    }
+}
+
+/// Whether the cached pid is safe to keep: always, where no process forks.
+#[cfg(not(unix))]
+fn pid_handler_ready() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -992,6 +1119,25 @@ mod tests {
         );
     }
 
+    /// A slot whose word names this live process's pid under another start,
+    /// as one left by a dead process whose pid the system then handed to
+    /// this one, is reaped; this process's own slot is not.
+    #[test]
+    fn reaper_frees_a_slot_whose_pid_now_names_another_start() {
+        let dir = PeerDirectory::create_anon().unwrap();
+        let mine = dir.claim_consumer_slot().unwrap();
+        let stale = dir.claim_consumer_slot().unwrap();
+        let me = crate::process_identity::current();
+        let other_start = crate::process_identity::holder_stamp(me).wrapping_add(1).max(1);
+        dir.pid_word(stale).store(
+            crate::process_identity::holder(crate::process_identity::holder_pid(me), other_start),
+            AtomOrd::Release,
+        );
+        dir.reap_dead_peers();
+        assert!(dir.consumer_slot_claimed(mine), "the reaper freed this process's own slot");
+        assert!(!dir.consumer_slot_claimed(stale), "the reaper left a slot of a pid's earlier process");
+    }
+
     /// A consumer that drains through `try_claim_ring` owns rings without
     /// ever claiming a consumer slot, which is what every in-process
     /// consumer does. Such an owner is live and popping, so its rings are
@@ -1047,6 +1193,125 @@ mod tests {
 
         drop(dir_a);
         drop(dir_b);
-        std::fs::remove_file(&path).ok();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("could not clear {}: {e}", path.display()),
+        }
+    }
+
+    /// A shared-memory directory name unique to this run and `tag`.
+    fn shm_name(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the wall clock is after the epoch")
+            .as_nanos();
+        format!("subetha_peerdir_{tag}_{}_{nanos}", std::process::id())
+    }
+
+    /// A shared-memory directory a handle left half laid out, some owner
+    /// words written and its magic not, is finished by the next handle at
+    /// once rather than waited on, every ring unowned; one an earlier
+    /// SubEtha left in progress is refused at once as another layout's
+    /// magic.
+    #[test]
+    fn a_shm_layout_left_unfinished_is_finished_and_an_earlier_one_refused_at_once() {
+        for (tag, magic) in [("unfinished", 0u32), ("earlier", 1u32)] {
+            let name = shm_name(tag);
+            let mut left = crate::shm_file::ShmFile::create_or_open_named(&name, peer_directory_size())
+                .expect("the region left behind");
+            let base = left.as_mut_slice().as_mut_ptr();
+            let unowned = pack_owner(OWNER_NONE, OWNER_NONE);
+            for ring in 0..PRODUCER_SLOT_CEILING / 2 {
+                unsafe { (*(base.add(OFF_OWNERS + ring * 8) as *const AtomicU64)).store(unowned, AtomOrd::Release) };
+            }
+            unsafe { (*(base as *const DirHeader)).magic.store(magic, AtomOrd::Release) };
+            let started = std::time::Instant::now();
+            let found = PeerDirectory::create_or_open_shm(&name);
+            assert!(
+                started.elapsed() < crate::mmf_attach::INIT_WAIT / 2,
+                "{tag}: returned only after {:?}",
+                started.elapsed()
+            );
+            if magic == 0 {
+                let dir = found.expect("the next handle finishes the layout");
+                for ring in [0, PRODUCER_SLOT_CEILING / 2, PRODUCER_SLOT_CEILING - 1] {
+                    assert_eq!(dir.ring_owner(ring), (OWNER_NONE, OWNER_NONE), "ring {ring} is unowned");
+                }
+                assert!(dir.try_claim_ring(PRODUCER_SLOT_CEILING - 1, 3), "an unowned ring is claimed");
+                assert_eq!(dir.ring_owner(PRODUCER_SLOT_CEILING - 1), (3, OWNER_NONE));
+            } else {
+                match found {
+                    Ok(_) => panic!("a directory another layout was building was attached"),
+                    Err(e) => assert!(
+                        matches!(&e, RingError::LayoutMismatch(m)
+                            if *m == crate::layout::Mismatch::new("magic", 1, u64::from(DIR_MAGIC))),
+                        "{e:?}"
+                    ),
+                }
+            }
+            drop(left);
+        }
+    }
+
+    /// Handles that open one shared-memory directory together each lay it
+    /// out from zero, none waiting on another, and a ring one of them
+    /// claims while the others are still laying out stays claimed: a late
+    /// swap from zero leaves a claimed owner word alone.
+    #[test]
+    fn handles_racing_to_lay_out_a_shm_directory_keep_every_claim() {
+        let name = shm_name("race");
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8u16)
+            .map(|me| {
+                let (name, gate) = (name.clone(), std::sync::Arc::clone(&gate));
+                std::thread::spawn(move || {
+                    gate.wait();
+                    let dir = PeerDirectory::create_or_open_shm(&name).expect("each handle lays out or attaches");
+                    let ring = usize::from(me) * 7;
+                    assert!(dir.try_claim_ring(ring, me), "handle {me} claims its own ring");
+                    dir
+                })
+            })
+            .collect();
+        let dirs: Vec<PeerDirectory> =
+            handles.into_iter().map(|h| h.join().expect("the handle's thread")).collect();
+        for me in 0..8u16 {
+            let ring = usize::from(me) * 7;
+            assert!(
+                dirs.iter().all(|d| d.ring_owner(ring) == (me, OWNER_NONE)),
+                "ring {ring} lost the claim handle {me} made"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cached_pid_is_the_system_s() {
+        assert_eq!(current_pid(), std::process::id());
+        assert_eq!(current_pid(), std::process::id(), "the second read comes from the cache");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_gets_its_own_pid_not_its_parent_s() {
+        let parent = current_pid();
+        assert_eq!(parent, std::process::id());
+        // SAFETY: the child calls only async-signal-safe operations (atomic
+        // loads and stores, getpid) before _exit.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed: {}", std::io::Error::last_os_error());
+        if child == 0 {
+            let own = unsafe { libc::getpid() } as u32;
+            let got = current_pid();
+            let code = if got == own && got != parent { 0 } else { 1 };
+            // SAFETY: ends the child without running the parent's handlers.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above.
+        let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+        assert_eq!(waited, child);
+        assert!(libc::WIFEXITED(status), "the child did not exit: status {status}");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "the child got its parent's pid or another");
     }
 }

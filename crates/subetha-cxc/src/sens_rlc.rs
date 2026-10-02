@@ -96,7 +96,7 @@ const AMPLIFICATION_FACTOR: u64 = 3;
 
 /// How long the receiver waits for a `PATH_RESPONSE` before declaring the new
 /// address unreachable and reverting to the previous one (a spoofed move never
-/// answers; a genuine migration answers within a round trip).
+/// replies; a genuine migration replies within a round trip).
 const CHALLENGE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Minimum interval between resends of one admission challenge. Bounds the
@@ -2236,7 +2236,7 @@ pub struct SensOMaticRlcReceiver {
     session_service_errors: u64,
     /// Frames that named no session and were attributed to none: a frame
     /// without a connection id that is not a PATH_RESPONSE, or a PATH_RESPONSE
-    /// whose id holds no live window and answers no admission challenge.
+    /// whose id holds no live window and replies to no admission challenge.
     /// Counted with the last such type byte (0 for an empty datagram); never
     /// routed, so no session's address moves on their account.
     unattributed_frames: u64,
@@ -2638,7 +2638,7 @@ impl RlcSession {
     /// `false` for a frame this session does not own, so it is not counted as
     /// received.
     fn route_and_process(&mut self, inner: &[u8], from: SocketAddr, arrival_us: f64) -> bool {
-        // A PATH_RESPONSE answers an outstanding challenge: it is routed by id
+        // A PATH_RESPONSE replies to an outstanding challenge: it is routed by id
         // and by the nonce, not delivered as data.
         if inner.first() == Some(&PKT_RLC_PATH_RESPONSE) {
             self.handle_path_response(inner, from);
@@ -2760,7 +2760,7 @@ impl RlcSession {
     }
 
     /// Expire an unanswered challenge: if no PATH_RESPONSE arrived within
-    /// [`CHALLENGE_TIMEOUT`], the move was spoofed (a genuine peer answers within
+    /// [`CHALLENGE_TIMEOUT`], the move was spoofed (a genuine peer replies within
     /// a round trip), so revert to the previous address and lift the cap.
     fn expire_stale_challenge(&mut self) {
         if let Some((_, _, sent)) = self.pending_challenge
@@ -3407,10 +3407,10 @@ impl SensOMaticRlcReceiver {
     /// established session for a forgery to disturb, and this is the ordinary
     /// point-to-point case. Every id after that is challenged before a decode
     /// window is opened for it, so an off-path attacker cannot make a receiver
-    /// allocate state by spraying connection ids it cannot receive answers for.
+    /// allocate state by spraying connection ids it cannot receive replies for.
     ///
     /// Only `DATA` and `REPAIR` carry a connection id, and a `PATH_RESPONSE` carries
-    /// the id of the window it answers. Nothing else has an owner here: such a
+    /// the id of the window it replies to. Nothing else has an owner here: such a
     /// frame is counted in [`unattributed_frames`](Self::unattributed_frames)
     /// and reaches no session, so no session's address moves on the word of a
     /// frame that could have come from anyone.
@@ -3504,7 +3504,7 @@ impl SensOMaticRlcReceiver {
 
     /// `(frames, last type byte)` for frames that named no session: a frame
     /// without a connection id that is not a PATH_RESPONSE, or a PATH_RESPONSE
-    /// for an id with no live window that answered no admission challenge.
+    /// for an id with no live window that replied to no admission challenge.
     /// Non-zero under a stray or misconfigured sender (a TLS sender at a
     /// cleartext receiver sends only id-less frames); none of them moved any
     /// session's address. The byte is 0 for an empty datagram.
@@ -3526,7 +3526,7 @@ impl SensOMaticRlcReceiver {
         (self.session_admissions, self.session_admission_failures)
     }
 
-    /// Whether `cid` holds an admitted session, and the address it answered
+    /// Whether `cid` holds an admitted session, and the address it replied to
     /// its challenge from. `None` for an id never admitted.
     pub fn session_admissions_for(&self, cid: u64) -> Option<SocketAddr> {
         self.sessions.get(&cid).and_then(|s| s.peer())
@@ -3596,8 +3596,8 @@ impl SensOMaticRlcReceiver {
     }
 
     /// Drop admission challenges that went unanswered past [`CHALLENGE_TIMEOUT`]
-    /// and count them. A genuine peer answers within a round trip; a forged id
-    /// never answers, so this is the counter that rises under a forgery.
+    /// and count them. A genuine peer replies within a round trip; a forged id
+    /// never replies, so this is the counter that rises under a forgery.
     fn expire_stale_admissions(&mut self) {
         let before = self.pending_admissions.len();
         self.pending_admissions
@@ -3852,7 +3852,7 @@ mod tests {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let rx = std::thread::spawn(move || {
             // Injected loss guarantees peer 2 dies with gaps outstanding, so
-            // the receiver keeps re-requesting from a port that answers with
+            // the receiver keeps re-requesting from a port that replies with
             // ICMP only.
             let mut recv = SensOMaticRlcReceiver::bind("127.0.0.1:0", symbol_len)
                 .unwrap()
@@ -4771,7 +4771,7 @@ mod tests {
         attacker.send_to(&forged, recv_addr).unwrap();
 
         // The receiver migrates optimistically to the attacker address and
-        // challenges it. The attacker never answers (it drains and ignores any
+        // challenges it. The attacker never replies (it drains and ignores any
         // challenge), so after the timeout the receiver must revert.
         let start = Instant::now();
         while start.elapsed() < CHALLENGE_TIMEOUT + Duration::from_millis(300) {

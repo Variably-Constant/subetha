@@ -10,7 +10,10 @@
 //!    more than `grace_epochs` behind the global epoch).
 //!
 //! Election term increments on each handover so processes can
-//! observe leadership changes by polling the term.
+//! observe leadership changes by polling the term. A claim by the
+//! current leader's own id that finds its heartbeat stale is a handover
+//! too, and steps the term once: a process that drew a dead leader's
+//! pid, or a leader that lapsed past the grace.
 //!
 //! # Why lowest-live-PID
 //!
@@ -58,14 +61,34 @@ pub struct LeaderHeader {
 
 pub const LEADER_FILE_SIZE: usize = std::mem::size_of::<LeaderHeader>();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum LeaderError {
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for LeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutMismatch(m) => write!(f, "an election of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LeaderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for LeaderError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub struct SharedLeaderElection {
@@ -96,7 +119,8 @@ impl SharedLeaderElection {
             path.as_ref(),
             LEADER_FILE_SIZE,
             |ptr| unsafe { Self::init_region(ptr) },
-            |ptr| unsafe { (*(ptr as *const LeaderHeader)).magic == LEADER_MAGIC },
+            |ptr| unsafe { (*(ptr as *const LeaderHeader)).magic },
+            LEADER_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, LeaderError::LayoutMismatch))?;
         Ok(Self {
@@ -137,13 +161,22 @@ impl SharedLeaderElection {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LeaderError> {
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < LEADER_FILE_SIZE as u64 {
-            return Err(LeaderError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < LEADER_FILE_SIZE as u64 {
+            return Err(LeaderError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                LEADER_FILE_SIZE as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(LEADER_FILE_SIZE).map_mut(&file)? };
         let hdr = unsafe { &*(mmap.as_ptr() as *const LeaderHeader) };
         if hdr.magic != LEADER_MAGIC {
-            return Err(LeaderError::LayoutMismatch);
+            return Err(LeaderError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                hdr.magic,
+                LEADER_MAGIC,
+            )));
         }
         Ok(Self {
             _file: file, mmap,
@@ -163,7 +196,8 @@ impl SharedLeaderElection {
     /// `grace_epochs` is the staleness window: when the current
     /// leader's heartbeat is more than this many epochs behind the
     /// global epoch, the leader is presumed dead and any process
-    /// can claim.
+    /// can claim. A claim by the leader's own id then steps the term
+    /// and refreshes the heartbeat, as a takeover does.
     pub fn try_claim_leadership(&self, my_pid: u32, grace_epochs: u64) -> bool {
         assert!(my_pid != NO_LEADER, "PID 0 is reserved for NO_LEADER sentinel");
         let header = self.header();
@@ -172,9 +206,23 @@ impl SharedLeaderElection {
             let can_claim = if cur_pid == NO_LEADER {
                 true
             } else if cur_pid == my_pid {
+                // The leader's own id finding its heartbeat stale is a
+                // handover: a newcomer that drew a dead leader's pid, or a
+                // leader that lapsed past the grace. Refreshing the heartbeat
+                // from the stale value lets one such claim step the term.
+                let beat = header.leader_heartbeat.load(Ordering::Acquire);
+                let global = header.global_epoch.load(Ordering::Acquire);
+                if global.saturating_sub(beat) > grace_epochs {
+                    if header.leader_heartbeat.compare_exchange(beat, global, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        header.election_term.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if header.current_leader_pid.load(Ordering::Acquire) != my_pid {
+                        continue;
+                    }
+                }
                 self.ring_sidecar
                     .push_op(crate::sidecar_ops::ownership::OP_CLAIM, 0);
-                return true;  // already leader
+                return true;
             } else if my_pid < cur_pid {
                 true  // lower PID preempts
             } else {
@@ -380,6 +428,26 @@ mod tests {
         // Same-PID re-claim is a no-op; term stays.
         assert!(e.try_claim_leadership(100, 3));
         assert_eq!(e.election_term(), t2);
+    }
+
+    /// A claim by the leader's own id that finds its heartbeat stale is a
+    /// handover, as a process that drew a dead leader's pid makes one: the
+    /// term steps once and the heartbeat is fresh again, so a higher id
+    /// cannot take over and a second claim leaves the term alone.
+    #[test]
+    fn a_stale_claim_by_the_leaders_own_id_steps_the_term() {
+        let p = tmp("stale-self");
+        let e = SharedLeaderElection::create(&p).unwrap();
+        assert!(e.try_claim_leadership(100, 1));
+        let t = e.election_term();
+        e.tick_epoch();
+        e.tick_epoch();
+        assert!(e.try_claim_leadership(100, 1), "the id still leads");
+        assert_eq!(e.election_term(), t + 1, "the stale self-claim is a handover");
+        assert_eq!(e.header().leader_heartbeat.load(Ordering::Acquire), e.global_epoch(), "the heartbeat is fresh");
+        assert!(!e.try_claim_leadership(500, 1), "a higher id finds the leader fresh");
+        assert!(e.try_claim_leadership(100, 1));
+        assert_eq!(e.election_term(), t + 1, "a fresh self-claim leaves the term");
     }
 
     #[test]

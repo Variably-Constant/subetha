@@ -29,6 +29,7 @@ Bounded, lock-free FIFO / LIFO / pub-sub structures backed by an MMF.
 | 1P / 1C blocking send / recv (cross-process futex) | `BlockingSpscRing` | none needed | [blocking-spsc-ring](blocking-spsc-ring/) |
 | NP / 1C blocking send / recv (cross-process futex) | `BlockingMpscRing` | none needed | [blocking-mpsc-ring](blocking-mpsc-ring/) |
 | NP / MC blocking send / recv (cross-process futex) | `BlockingMpmcRing` | none needed | [blocking-mpmc-ring](blocking-mpmc-ring/) |
+| Shape unknown, with waits every surface shares | `BlockingAdaptiveRing` (an `AdaptiveRing` with the two wakers and the notify record the C ABI, Python and PowerShell rings use) | none needed | [blocking-adaptive-ring](blocking-adaptive-ring/) |
 
 The composed family drops the per-slot sequence atomic that
 Vyukov MPMC needs for global FIFO, trades global ordering for
@@ -47,7 +48,7 @@ non-private `_umtx_op` on FreeBSD carry the wake across the
 process boundary; on Windows a cross-process waiter waits on the
 hardware monitor tier (MONITORX/UMONITOR, physical-address based)
 and then sleeps on a named park event its waker sets, while
-`WaitOnAddress` serves anon-backed intra-process wakers. See [`cross-process-waker`]({{<
+`WaitOnAddress` serves only untimed waits on anon-backed wakers. See [`cross-process-waker`]({{<
 ref "../coordination-types/cross-process-waker" >}}) for the
 underlying protocol and the measured wait ladder.
 
@@ -77,6 +78,7 @@ underlying protocol and the measured wait ladder.
 | [Deque Dispatcher](dispatch-deque/) | Per-shape routing composition | Owns one handle per variant; picks the variant per call based on `WorkloadShape` (n_thieves, batch_size, wait_idle) |
 | [Blocking SPSC Ring](blocking-spsc-ring/) | Lamport SPSC + 2 `CrossProcessWaker` for kernel-park on empty/full | 1 producer + 1 consumer; `send_blocking` / `recv_blocking` with timeout |
 | [Blocking MPSC Ring](blocking-mpsc-ring/) | Composed-SPSC MPSC + per-ring producer wakers + shared consumer waker | N producers + 1 consumer; blocking send / recv with cross-process futex |
+| [Blocking Adaptive Ring](blocking-adaptive-ring/) | `AdaptiveRing` + a consumer waker, a producer waker and a notify record beside its backings | Any shape; blocking send / recv that wakes across processes and surfaces |
 | [Blocking MPMC Ring](blocking-mpmc-ring/) | Composed-SPSC MPMC grid + per-ring producer wakers + per-subset consumer wakers | N producers + M consumers; blocking send / recv with cross-process futex |
 | [Async SPSC Ring](async-spsc-ring/) | `Future`-shaped adapter on `BlockingSpscRing`; `.recv().await` / `.send().await` via short-lived worker threads | Executor-agnostic async integration; one worker thread per in-flight future |
 

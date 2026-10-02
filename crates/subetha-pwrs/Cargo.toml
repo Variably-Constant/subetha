@@ -2,9 +2,7 @@
 name = "subetha-pwrs"
 version.workspace = true
 edition.workspace = true
-# PoWerRuSt 0.3.2 builds with rustc 1.98 and later, so this module does
-# too, where the rest of the workspace needs 1.96.
-rust-version = "1.98"
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -97,12 +95,13 @@ subetha-pointers = { workspace = true }
 # a class and its build tool generates the managed shell around the
 # library. Registered under the project's own name because crates.io
 # carries an unrelated `pwrs` from 2015; the library it builds is still
-# `pwrs`, which is what the source writes. 0.3.0 is what lets the
-# sidecar's own thread run a policy ScriptBlock, through
-# attach_current_thread. The version is exact because the module is
-# built by the cargo-pwrs of the same version, whose managed runtime and
-# this native must agree on the host table.
-pwrs = { package = "PoWerRuSt", version = "=0.3.2" }
+# `pwrs`, which is what the source writes. Its attach_current_thread lets
+# the sidecar's own thread run a policy ScriptBlock. The version is exact
+# because the module is built by the cargo-pwrs of the same version, whose
+# managed runtime and this native must agree on the host table: a library
+# refuses the shorter table an earlier cargo-pwrs's runtime gives it, and
+# fails to import with "pwrs_module_init failed with status 4".
+pwrs = { package = "PoWerRuSt", version = "=1.0.0" }
 
 # The bridges are written against an async runtime; the module holds one
 # for all of them and starts it the first time a bridge needs it.

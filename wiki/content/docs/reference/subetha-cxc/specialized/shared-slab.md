@@ -17,12 +17,11 @@ addressed by an index the caller chooses. `set(i, v)` writes a slot,
 retries rather than seeing a mixture.
 
 > **The "record too large for a cache line, still read without a
-> lock" primitive.** `SharedVec` gives per-slot SeqLock reads but
-> caps a payload at `VEC_PAYLOAD_BYTES` = 52, because its slot is
-> one cache line. `SharedRegion` carries records of any size but
-> reads and writes a slot plainly, so a concurrent read tears.
-> `SharedSlab` is the third point: any record size, the caller's own
-> index, the same SeqLock.
+> lock" primitive.** `SharedVec` reads without a lock too but caps an
+> element at `VEC_PAYLOAD_BYTES` = 56. `SharedRegion` carries records
+> of any size but reads and writes a slot plainly, so a concurrent read
+> tears. `SharedSlab` is the third point: any record size, the caller's
+> own index, and a read that never sees a mixture.
 
 **Constraints (read first):**
 
@@ -123,7 +122,8 @@ slot cannot carry at all - against `Mutex<Vec<Record>>` and
 | `slab.capacity()` / `slab.is_writable()` / `slab.flush()` | Slots addressed; whether this mapping may write; msync. |
 | `slab_slot_size::<T>()` / `slab_file_size::<T>(capacity)` | Stride of one slot; bytes the file needs. |
 
-`SlabError` is `OutOfBounds` / `LayoutMismatch` / `ReadOnly` /
+`SlabError` is `OutOfBounds` / `LayoutMismatch(Mismatch)` /
+`InvalidArgument(&'static str)` / `PayloadTooLarge` / `ReadOnly` /
 `IoError`.
 
 ---
@@ -197,7 +197,7 @@ lock and without write access to the file.
   `size_of::<T>()`, so a mismatch is refused as `LayoutMismatch`
   rather than returning misaligned records.
 
-- **Reaching for a slab where a `SharedVec` fits.** A record of 52
+- **Reaching for a slab where a `SharedVec` fits.** A record of 56
   bytes or fewer with append-plus-index semantics is what `SharedVec`
   is; the slab costs a wider stride to carry the general case.
 
@@ -209,8 +209,9 @@ lock and without write access to the file.
 - Bench: `crates/subetha-cxc/benches/shared_slab.rs` (get, set and a
   scattered get on a 168-byte record vs `Mutex<Vec>` and
   `RwLock<Vec>`).
-- Sibling primitive: [Shared Vec](../shared-vec/) - the same SeqLock
-  with a one-cache-line slot and append-plus-index semantics.
+- Sibling primitive: [Shared Vec](../shared-vec/) - append-plus-index
+  semantics in slots of one or two cache lines, each claimed by one
+  compare-and-swap.
 - Sibling primitive: [Shared Region](../arenas/shared-region/) -
   records of any size with an allocator and a free list, read and
   written plainly.

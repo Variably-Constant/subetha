@@ -84,12 +84,11 @@
 //! With M concurrent consumers, "global FIFO delivery" is
 //! meaningless downstream - two concurrent pops race regardless of
 //! pop order - so merge mode implies a single active drainer. The lease
-//! lives in the header (`drainer_token` + heartbeat + epoch) and
-//! follows the [`OwnerLease`](crate::OwnerLease) claim protocol
-//! (CAS-claim when free, heartbeat-grace takeover when the holder
-//! goes silent), embedded here so every locale - including Anon and
-//! ShmFs, which `OwnerLease`'s file backing cannot serve - gets the
-//! same mechanism from the same region.
+//! lives in the header (`drainer_token` + heartbeat + epoch): a consumer
+//! claims it by compare-and-swap when it is free and takes it over once
+//! the holder's heartbeat has been silent for a grace window of epochs.
+//! It lives in the ring's own region, so every locale, Anon and ShmFs
+//! included, gets the same mechanism.
 
 use std::fs::File;
 use std::path::Path;
@@ -97,7 +96,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomOrd};
 
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::shared_ring::RingError;
+use crate::shared_ring::{long_enough, RingError};
 
 /// Magic number identifying an ordering region. ASCII "ORDR" + version.
 pub const ORDERING_MAGIC: u64 = 0x4F52_4452_0000_0001;
@@ -382,7 +381,7 @@ pub struct OrderingHeader {
     /// confirmed liveness at.
     pub drainer_heartbeat: AtomicU64,
     /// Global epoch for heartbeat-grace takeover. Ticked by the
-    /// sidecar (or any caller); mirrors `OwnerLease::tick_epoch`.
+    /// sidecar, or by any caller.
     pub drainer_epoch: AtomicU64,
     _pad: [u8; 8],
 }
@@ -535,16 +534,10 @@ impl OrderingRegion {
     ) -> Result<Self, RingError> {
         let total = ordering_region_size(max_producers);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(file.metadata()?.len(), total)?;
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let header = unsafe { &*(mmap.as_ptr() as *const OrderingHeader) };
-        if header.magic != ORDERING_MAGIC {
-            return Err(RingError::LayoutMismatch);
-        }
-        let kind = StampKind::from_u32(header.stamp_kind)
-            .ok_or(RingError::LayoutMismatch)?;
+        let kind = Self::adopted_kind(header)?;
         let raw_ptr = mmap.as_ptr() as *mut u8;
         Ok(Self {
             _backing: OrderingBacking::File(file, mmap),
@@ -563,9 +556,7 @@ impl OrderingRegion {
     ) -> Result<Self, RingError> {
         let total = ordering_region_size(max_producers);
         let mut shm = shm;
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         unsafe { init_ordering_layout(raw_ptr, max_producers, kind) };
         Ok(Self {
@@ -586,22 +577,30 @@ impl OrderingRegion {
     ) -> Result<Self, RingError> {
         let total = ordering_region_size(max_producers);
         let mut shm = shm;
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         let header = unsafe { &*(raw_ptr as *const OrderingHeader) };
-        if header.magic != ORDERING_MAGIC {
-            return Err(RingError::LayoutMismatch);
-        }
-        let kind = StampKind::from_u32(header.stamp_kind)
-            .ok_or(RingError::LayoutMismatch)?;
+        let kind = Self::adopted_kind(header)?;
         Ok(Self {
             _backing: OrderingBacking::Shm(shm),
             raw_ptr,
             max_producers,
             kind,
         })
+    }
+
+    /// The creator's stamp kind, read from a header whose magic is this
+    /// layout's; a header that is not one, or names a kind this build
+    /// does not read, is refused.
+    fn adopted_kind(header: &OrderingHeader) -> Result<StampKind, RingError> {
+        if header.magic != ORDERING_MAGIC {
+            return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                header.magic,
+                ORDERING_MAGIC,
+            )));
+        }
+        StampKind::from_u32(header.stamp_kind).ok_or(RingError::UnknownStampKind(header.stamp_kind))
     }
 
     /// Stamp kind this region was created with.
@@ -805,8 +804,8 @@ impl OrderingRegion {
     }
 
     // ---------------------------------------------------------------
-    // Drainer lease (OwnerLease claim protocol embedded in the
-    // header so all three locales share one mechanism).
+    // Drainer lease, in the header so all three locales share one
+    // mechanism.
     // ---------------------------------------------------------------
 
     /// Try to become (or confirm being) the active merge drainer.
@@ -1051,9 +1050,28 @@ mod tests {
         std::fs::write(&p, vec![0u8; ordering_region_size(2)]).unwrap();
         assert!(matches!(
             OrderingRegion::open(&p, 2),
-            Err(RingError::LayoutMismatch)
+            Err(RingError::LayoutMismatch(crate::layout::Mismatch {
+                field: "magic",
+                found: 0,
+                wanted: ORDERING_MAGIC,
+            }))
         ));
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn open_refuses_a_stamp_kind_it_does_not_read() {
+        let p = std::env::temp_dir().join(format!(
+            "subetha-ordering-kind-{}.bin", std::process::id(),
+        ));
+        let mut bytes = vec![0u8; ordering_region_size(2)];
+        let magic_at = std::mem::offset_of!(OrderingHeader, magic);
+        bytes[magic_at..magic_at + 8].copy_from_slice(&ORDERING_MAGIC.to_ne_bytes());
+        let kind_at = std::mem::offset_of!(OrderingHeader, stamp_kind);
+        bytes[kind_at..kind_at + 4].copy_from_slice(&9u32.to_ne_bytes());
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(matches!(OrderingRegion::open(&p, 2), Err(RingError::UnknownStampKind(9))));
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]

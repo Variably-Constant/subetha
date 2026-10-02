@@ -58,16 +58,40 @@ pub const fn tile_file_size() -> usize {
     size_of::<TileHeader>() + TILE_CAP * size_of::<VersionedSlot>()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum TileError {
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     PayloadTooLarge,
     Full,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for TileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutMismatch(m) => write!(f, "a tile of another shape: {m}"),
+            Self::PayloadTooLarge => {
+                write!(f, "the value type is larger than a slot or aligned past 8")
+            }
+            Self::Full => write!(f, "every lane is taken"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_) | Self::PayloadTooLarge | Self::Full => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for TileError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub struct SharedTimePointTile<T: Copy + 'static> {
@@ -101,7 +125,8 @@ impl<T: Copy + 'static> SharedTimePointTile<T> {
             path.as_ref(),
             tile_file_size(),
             |ptr| unsafe { Self::init_region(ptr) },
-            |ptr| unsafe { (*(ptr as *const TileHeader)).magic == TIME_POINT_MAGIC },
+            |ptr| unsafe { (*(ptr as *const TileHeader)).magic },
+            TIME_POINT_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, TileError::LayoutMismatch))?;
         Self::from_region(file, mmap)
@@ -139,12 +164,12 @@ impl<T: Copy + 'static> SharedTimePointTile<T> {
     /// payload type.
     fn from_region(file: File, mmap: MmapMut) -> Result<Self, TileError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const TileHeader) };
-        if hdr.magic != TIME_POINT_MAGIC
-            || hdr.capacity != TILE_CAP as u32
-            || hdr.payload_size as usize != size_of::<T>()
-        {
-            return Err(TileError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, TIME_POINT_MAGIC),
+            ("capacity", u64::from(hdr.capacity), TILE_CAP as u64),
+            ("payload size", u64::from(hdr.payload_size), size_of::<T>() as u64),
+        ])
+        .map_err(TileError::LayoutMismatch)?;
         Ok(Self {
             _file: file, mmap, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
@@ -155,8 +180,13 @@ impl<T: Copy + 'static> SharedTimePointTile<T> {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TileError> {
         Self::check_layout()?;
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < tile_file_size() as u64 {
-            return Err(TileError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < tile_file_size() as u64 {
+            return Err(TileError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                tile_file_size() as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(tile_file_size()).map_mut(&file)? };
         Self::from_region(file, mmap)
@@ -453,7 +483,11 @@ mod tests {
         assert_eq!(t2.visible_count(u64::MAX), 1, "attach dropped an occupied slot");
         assert!(matches!(
             SharedTimePointTile::<u32>::create(&p),
-            Err(TileError::LayoutMismatch),
+            Err(TileError::LayoutMismatch(crate::layout::Mismatch {
+                field: "payload size",
+                found: 8,
+                wanted: 4,
+            })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -489,7 +523,7 @@ mod tests {
             t.insert(i, i * 10).unwrap();
         }
         assert!(t.is_full());
-        assert_eq!(t.insert(99, 999).unwrap_err(), TileError::Full);
+        assert!(matches!(t.insert(99, 999).unwrap_err(), TileError::Full));
     }
 
     #[test]

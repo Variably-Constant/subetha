@@ -12,16 +12,17 @@
 > sits on the substrate.
 
 The substrate for the [SubEtha](https://github.com/Variably-Constant/SubEtha)
-adaptive primitives library. Six modules:
+adaptive primitives library. Seven modules:
 
 | Module | Public types | Role |
 |---|---|---|
 | `handshake` | `HandshakeHeader` | per-instance generation + in-flight tracker |
 | `observation` | `Observation`, `ObservationRing`, `thread_id`, `any_observer_armed` | per-instance multi-producer ring of op observations |
-| `migration` | `Generation<'a>`, `MigrationGuard<'a>` | RAII guards for the dual-stack protocol |
+| `migration` | `Generation<'a>`, `MigrationGuard<'a>` | guards for the dual-stack protocol |
 | `marshal` | `Marshal`, `MarshalError` | the contract for a value that crosses an address-space boundary byte-identically |
 | `axis_signature` | `Axis`, `AxisMask`, `Fusion` | the direction-signature catalog the deque dispatcher routes by |
 | `cpuid` | `cpuid()`, `Cpuid`, `has_waitpkg`, `has_movdir64b`, `core_kind_here` | what the processor reports through CPUID, read once per process |
+| `swap_cell` | `SwapCell`, `SwapCellOption` | an `Arc` swapped atomically and read without touching its reference count |
 
 ## What it ships
 
@@ -39,8 +40,10 @@ adaptive primitives library. Six modules:
   buffer only when a sidecar arms it. A push into a full ring is
   dropped (sampling, not coordination).
 
-- **`Generation` and `MigrationGuard`**. RAII helpers for
-  op-side entry/exit and coordinator-side migrate-then-drain.
+- **`Generation` and `MigrationGuard`**. `Generation` holds an
+  in-flight slot from op entry and releases it on drop.
+  `MigrationGuard` bumps the generation and swaps the tag, then
+  drains the old generation when asked; it does not drain on drop.
 
 - **`Marshal`**. An `unsafe` trait for a value that is flattened into
   a fixed-size byte payload and rebuilt byte-identically in another
@@ -59,6 +62,13 @@ adaptive primitives library. Six modules:
   the hypervisor, and whether the processor has cores of more than
   one kind.
 
+- **`SwapCell`**. One `Arc<T>` that any thread reads through a guard,
+  replaces, or replaces only while it still holds the expected value.
+  A read records a debt in a slot of its own thread's instead of
+  touching the reference count, and a replaced value drops when its
+  last reader lets go, as a plain `Arc` would. `SwapCellOption` holds
+  an `Option<Arc<T>>`.
+
 ## Requirements
 
 SubEtha builds on **stable Rust** (edition 2024, MSRV 1.96). The
@@ -76,7 +86,7 @@ it:
 | `subetha-pointers` | `subetha-core` |
 | `subetha-sidecar` | `subetha-core` |
 | `subetha-cxc` | `subetha-core`, `subetha-pointers`, `subetha-sidecar` |
-| `subetha-ffi` | `subetha-cxc` |
+| `subetha-ffi`, `subetha-py`, `subetha-pwrs` | `subetha-core`, `subetha-pointers`, `subetha-sidecar`, `subetha-cxc` |
 | `subetha` | re-exports `subetha-core`, `subetha-pointers`, `subetha-sidecar` and `subetha-cxc` |
 
 ## Documentation

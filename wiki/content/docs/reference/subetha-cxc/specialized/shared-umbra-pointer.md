@@ -320,7 +320,7 @@ Process A populates a `SharedVec<SharedUmbraPointer<Row>>`:
 
 ```rust
 let region: SharedRegion<Row> = SharedRegion::create(&row_path, 100_000)?;
-let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::create(&idx_path, 100_000)?;
+let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::create(&idx_path, 100_000, 1)?;
 for row in incoming_rows {
     let p = SharedUmbraPointer::from_region_alloc_hash_prefix(
         &region, row
@@ -333,7 +333,7 @@ Process B opens the same region and index and scans by prefix:
 
 ```rust
 let region: SharedRegion<Row> = SharedRegion::open(&row_path, 100_000)?;
-let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::open(&idx_path, 100_000)?;
+let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::open(&idx_path, 100_000, 1)?;
 
 let query_hash: u32 = compute_hash(&query);
 let snap = index.snapshot();
@@ -462,8 +462,8 @@ All confirmed against the source or the bench:
   separate region.
 - **Extensions are not atomic.** `set_ext` and `ext` write /
   read across the tag + payload boundary without
-  synchronization. For concurrent writers use external locking
-  (e.g. SharedRwLock).
+  synchronization, so one writer at a time owns a pointer's
+  extension.
 - **`PartialEq` / `Eq` are over (target, prefix) only.** The
   struct implements `PartialEq`/`Eq` manually (it does not
   implement `Hash`). Two pointers with the same target+prefix
