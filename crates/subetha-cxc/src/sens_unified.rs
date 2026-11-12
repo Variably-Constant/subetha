@@ -3030,7 +3030,8 @@ mod tests {
     ///
     /// Combines what the other multi-peer tests each cover separately: the
     /// demux socket, sparse traffic that lets the receiver's timers run between
-    /// frames, and a peer that stops.
+    /// frames, and a peer that stops. A failure names what each sender did,
+    /// which peers' items came under each tag, and every failed poll.
     #[test]
     fn unified_three_sparse_peers_survive_one_going_silent() {
         use std::sync::mpsc;
@@ -3056,29 +3057,44 @@ mod tests {
         let rh = std::thread::spawn(move || {
             let mut recv = recv;
             let mut got: Vec<(u64, u64)> = Vec::new();
+            let mut failed_polls = 0usize;
+            let mut first_failure = None;
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(15) && stop_rx.try_recv().is_err() {
-                let batch: Vec<(u64, Vec<u8>)> = recv.poll_from().unwrap_or_default();
-                for (tag, it) in batch {
-                    let mut s = [0u8; 8];
-                    s.copy_from_slice(&it[..8]);
-                    let v = u64::from_le_bytes(s);
-                    got.push((tag, v));
+                match recv.poll_from() {
+                    Ok(batch) => {
+                        for (tag, it) in batch {
+                            let mut s = [0u8; 8];
+                            s.copy_from_slice(&it[..8]);
+                            got.push((tag, u64::from_le_bytes(s)));
+                        }
+                    }
+                    Err(e) => {
+                        failed_polls += 1;
+                        if first_failure.is_none() {
+                            first_failure = Some(format!("{e:?}"));
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            got
+            (got, failed_polls, first_failure)
         });
 
         let mut handles = Vec::new();
         for p in 0..peers {
             handles.push(std::thread::spawn(move || {
-                let mut send = UnifiedSensSender::connect("0.0.0.0:0", addr, cfg).unwrap();
+                let mut send = match UnifiedSensSender::connect("0.0.0.0:0", addr, cfg) {
+                    Ok(send) => send,
+                    Err(e) => return format!("peer {p}: connect failed: {e:?}"),
+                };
                 let mut buf = vec![0u8; 8];
                 let n = if p == 2 { silent_after } else { rounds };
+                let mut outcome = format!("peer {p}: sent all {n}");
                 for i in 0..n {
                     buf[..8].copy_from_slice(&((p << 56) | i).to_le_bytes());
-                    if send.send_item(&buf).is_err() {
+                    if let Err(e) = send.send_item(&buf) {
+                        outcome = format!("peer {p}: send {i} of {n} failed: {e:?}");
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(300));
@@ -3086,16 +3102,29 @@ mod tests {
                 if p != 2 {
                     std::thread::sleep(Duration::from_secs(2));
                 }
-                send.finish().ok();
+                format!("{outcome}; finish {:?}", send.finish())
             }));
         }
-        for h in handles {
-            h.join().ok();
-        }
-        stop_tx.send(()).ok();
-        let got: Vec<(u64, u64)> = rh.join().expect("collector thread");
+        let senders: Vec<String> = handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(outcome) => outcome,
+                Err(panic) => match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+                    (Some(text), _) => format!("a sender panicked: {text}"),
+                    (None, Some(text)) => format!("a sender panicked: {text}"),
+                    (None, None) => "a sender panicked".to_string(),
+                },
+            })
+            .collect();
+        // A collector that ran its 15 s out has dropped its end already.
+        let collector_ran_out = stop_tx.send(()).is_err();
+        let (got, failed_polls, first_failure) = rh.join().expect("collector thread");
 
-        let tags: std::collections::BTreeSet<u64> = got.iter().map(|(t, _)| *t).collect();
+        let mut peers_by_tag: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> =
+            std::collections::BTreeMap::new();
+        for &(tag, v) in &got {
+            peers_by_tag.entry(tag).or_default().insert(v >> 56);
+        }
         for p in 0..2u64 {
             let mine: Vec<u64> = got
                 .iter()
@@ -3105,8 +3134,9 @@ mod tests {
             assert_eq!(
                 mine,
                 (0..rounds).collect::<Vec<_>>(),
-                "surviving peer {p} stopped being delivered; got {} of {rounds}, \
-                 tags seen {tags:?}",
+                "surviving peer {p} stopped being delivered; got {} of {rounds}; peers by tag {peers_by_tag:?}; \
+                 senders {senders:?}; {failed_polls} polls failed, the first {first_failure:?}; \
+                 the collector ran out its time: {collector_ran_out}",
                 mine.len(),
             );
         }
