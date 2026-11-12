@@ -4771,11 +4771,17 @@ mod tests {
         attacker.send_to(&forged, recv_addr).unwrap();
 
         // The receiver migrates optimistically to the attacker address and
-        // challenges it. The attacker never replies (it drains and ignores any
-        // challenge), so after the timeout the receiver must revert.
+        // challenges it at its first poll after the forged frame arrives. The
+        // attacker never replies (it drains and ignores any challenge), so a
+        // poll once the challenge's timeout has passed reverts the receiver. A
+        // receiver kept off the processor challenges late, so the polls go on
+        // until the challenge has failed, up to a bound far past its timeout.
         let start = Instant::now();
-        while start.elapsed() < CHALLENGE_TIMEOUT + Duration::from_millis(300) {
-            recv.poll().ok();
+        let mut failed_polls = Vec::new();
+        while recv.path_validation_failures() == 0 && start.elapsed() < CHALLENGE_TIMEOUT + Duration::from_secs(10) {
+            if let Err(e) = recv.poll() {
+                failed_polls.push(e.to_string());
+            }
             // Drain the attacker socket so its buffer does not fill; never reply.
             let mut b = [0u8; 256];
             while attacker.recv_from(&mut b).is_ok() {}
@@ -4787,7 +4793,7 @@ mod tests {
         );
         assert!(
             recv.path_validation_failures() >= 1,
-            "the unanswered challenge must time out as a failure"
+            "the unanswered challenge must time out as a failure; failed polls: {failed_polls:?}"
         );
         assert_ne!(
             recv.peer(),
