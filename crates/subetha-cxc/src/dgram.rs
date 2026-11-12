@@ -924,8 +924,9 @@ mod linux_iou {
 
     /// A self-referential `recvmsg` context: the `msghdr` points at the addr
     /// / iov / control / buf fields of the same heap box, so the box must
-    /// never move while an SQE referencing it is in flight (it lives in the
-    /// `recv` Vec for the socket's lifetime).
+    /// never move, or be freed, while an SQE referencing it is in flight. It
+    /// lives in the `recv` Vec, which [`RecvState`]'s drop frees only once
+    /// every receive queued into it has posted its completion.
     struct RecvCtx {
         addr: libc::sockaddr_storage,
         iov: libc::iovec,
@@ -968,6 +969,9 @@ mod linux_iou {
         // vec_box lint assumes the boxing is unnecessary - it is not here).
         #[allow(clippy::vec_box)]
         recv: Vec<Box<RecvCtx>>,
+        /// Whether each context has a receive queued whose completion has
+        /// not been reaped, which the kernel may still write into it.
+        in_flight: Vec<bool>,
         ready: VecDeque<usize>,
         ready_len: Vec<usize>,
     }
@@ -978,6 +982,9 @@ mod linux_iou {
         // Boxed for the same stable-address reason as `RecvState::recv`.
         #[allow(clippy::vec_box)]
         send: Vec<Box<SendCtx>>,
+        /// Whether each context has a send queued whose completion has not
+        /// been reaped, which the kernel may still read from it.
+        in_flight: Vec<bool>,
         free_send: Vec<usize>,
     }
 
@@ -1010,11 +1017,13 @@ mod linux_iou {
             let e = opcode::RecvMsg::new(types::Fd(fd), msg)
                 .build()
                 .user_data(idx as u64);
-            // SAFETY: the msghdr + buffers live in the boxed ctx for the
-            // socket's lifetime; the ctx is not reused until this op completes.
+            // SAFETY: the msghdr and buffers live in the boxed ctx, which is
+            // not reused until this op completes and which the state's drop
+            // frees only once it has.
             if unsafe { self.ring.submission().push(&e) }.is_err() {
                 return Err(io::Error::other("io_uring SQ full (recv)"));
             }
+            self.in_flight[idx] = true;
             Ok(())
         }
 
@@ -1032,7 +1041,82 @@ mod linux_iou {
         /// Return every completed send's context to the free list.
         fn reap(&mut self) {
             for cqe in self.ring.completion() {
-                self.free_send.push(cqe.user_data() as usize);
+                let idx = cqe.user_data() as usize;
+                self.in_flight[idx] = false;
+                self.free_send.push(idx);
+            }
+        }
+    }
+
+    /// User data of the cancels [`settle`] queues; an operation's own user
+    /// data is its context's index, below this.
+    const CANCEL: u64 = u64::MAX;
+
+    /// Cancels every operation `in_flight` marks on `ring` and waits until
+    /// each has posted its completion, clearing its mark. Until then the
+    /// kernel may still write a datagram into the operation's context or
+    /// read one from it, even once the ring's descriptor is closed, since a
+    /// ring's teardown cancels its operations only later. An error is the
+    /// ring failing first, and an operation may then still complete.
+    fn settle(ring: &mut IoUring, in_flight: &mut [bool]) -> io::Result<()> {
+        let mut cancelled = false;
+        loop {
+            for cqe in ring.completion() {
+                let tag = cqe.user_data();
+                if tag != CANCEL {
+                    in_flight[tag as usize] = false;
+                }
+            }
+            if !in_flight.contains(&true) {
+                return Ok(());
+            }
+            if !cancelled {
+                for (idx, &busy) in in_flight.iter().enumerate() {
+                    if !busy {
+                        continue;
+                    }
+                    let cancel = opcode::AsyncCancel::new(idx as u64).build().user_data(CANCEL);
+                    // SAFETY: a cancel names its target by user data and
+                    // points at no memory.
+                    if unsafe { ring.submission().push(&cancel) }.is_err() {
+                        // A full queue goes to the kernel first.
+                        ring.submit()?;
+                        // SAFETY: as above.
+                        if unsafe { ring.submission().push(&cancel) }.is_err() {
+                            return Err(io::Error::other("io_uring SQ full (cancel)"));
+                        }
+                    }
+                }
+                cancelled = true;
+            }
+            match ring.submit_and_wait(1) {
+                Ok(_) => {}
+                // A signal, or completions the kernel holds past a full
+                // queue: the next pass reaps them and waits again.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(libc::EBUSY) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    impl Drop for RecvState {
+        fn drop(&mut self) {
+            if let Err(e) = settle(&mut self.ring, &mut self.in_flight) {
+                // A receive may still complete into its context, so the
+                // contexts are leaked rather than freed under it.
+                eprintln!("subetha: a datagram socket's io_uring receives could not all be ended ({e}); their buffers are leaked");
+                std::mem::forget(std::mem::take(&mut self.recv));
+            }
+        }
+    }
+
+    impl Drop for SendState {
+        fn drop(&mut self) {
+            if let Err(e) = settle(&mut self.ring, &mut self.in_flight) {
+                // A send may still read from its context, so the contexts
+                // are leaked rather than freed under it.
+                eprintln!("subetha: a datagram socket's io_uring sends could not all be ended ({e}); their buffers are leaked");
+                std::mem::forget(std::mem::take(&mut self.send));
             }
         }
     }
@@ -1051,6 +1135,7 @@ mod linux_iou {
             let mut recv = RecvState {
                 ring: recv_ring,
                 recv: (0..RECV_DEPTH).map(|_| RecvCtx::boxed()).collect(),
+                in_flight: vec![false; RECV_DEPTH],
                 ready: VecDeque::new(),
                 ready_len: vec![0usize; RECV_DEPTH],
             };
@@ -1060,6 +1145,7 @@ mod linux_iou {
             let send = SendState {
                 ring: send_ring,
                 send: (0..SEND_DEPTH).map(|_| Box::new(unsafe { std::mem::zeroed() })).collect(),
+                in_flight: vec![false; SEND_DEPTH],
                 free_send: (0..SEND_DEPTH).collect(),
             };
             Ok(Self {
@@ -1101,6 +1187,7 @@ mod linux_iou {
                 st.ring.completion().map(|cqe| (cqe.user_data(), cqe.result())).collect();
             for (ud, res) in completed {
                 let idx = ud as usize;
+                st.in_flight[idx] = false;
                 if res >= 0 {
                     st.ready_len[idx] = res as usize;
                     st.ready.push_back(idx);
@@ -1191,13 +1278,41 @@ mod linux_iou {
             let e = opcode::SendMsg::new(types::Fd(self.fd), msg)
                 .build()
                 .user_data(idx as u64);
-            // SAFETY: the msghdr + buffers live in the boxed send ctx; the ctx
-            // is not reused until this op completes (it left free_send).
+            // SAFETY: the msghdr and buffers live in the boxed send ctx, which
+            // is not reused until this op completes (it left free_send) and
+            // which the state's drop frees only once it has.
             if unsafe { st.ring.submission().push(&e) }.is_err() {
+                st.free_send.push(idx);
                 return Err(io::Error::other("io_uring SQ full (send)"));
             }
+            st.in_flight[idx] = true;
             st.ring.submit()?;
             Ok(data.len())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::IoUringDgram;
+        use std::net::UdpSocket;
+
+        /// A dropped receiver leaves nothing of its socket with the kernel:
+        /// its queued receives have completed before its contexts are
+        /// freed, so none of them still holds the socket, and its port
+        /// binds again at once.
+        #[test]
+        fn a_dropped_receiver_gives_its_port_back_at_once() {
+            let sock = UdpSocket::bind("127.0.0.1:0").expect("a socket");
+            let addr = sock.local_addr().expect("its address");
+            let dgram = match IoUringDgram::new(sock) {
+                Ok(dgram) => dgram,
+                Err((_sock, e)) => {
+                    eprintln!("no io_uring on this host, so no receiver to drop: {e}");
+                    return;
+                }
+            };
+            drop(dgram);
+            UdpSocket::bind(addr).expect("the port binds again once the receiver drops");
         }
     }
 }
