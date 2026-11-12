@@ -53,6 +53,7 @@ pub(crate) fn within_lost(mut holds: impl FnMut() -> bool) -> bool {
 thread_local! {
     static ARMED: RefCell<Option<Arc<Pause>>> = const { RefCell::new(None) };
     static PASSING: Cell<usize> = const { Cell::new(0) };
+    static THEN: RefCell<Option<(usize, Arc<Pause>)>> = const { RefCell::new(None) };
     static REFUSE_CREATE: Cell<bool> = const { Cell::new(false) };
     static WAITER_HOLD: Cell<Option<Duration>> = const { Cell::new(None) };
 }
@@ -99,7 +100,7 @@ impl Pause {
     /// one. A loaded host can leave a thread it has just started unrun for
     /// longer than [`PARK`], so reaching the point is waited for as a lost
     /// wake is; one that finishes without reaching it returns at once.
-    fn reached<T>(&self, armed: &JoinHandle<T>) -> bool {
+    pub(crate) fn reached<T>(&self, armed: &JoinHandle<T>) -> bool {
         let deadline = Instant::now() + LOST;
         while !self.reached.load(Ordering::SeqCst) {
             if armed.is_finished() || Instant::now() >= deadline {
@@ -139,9 +140,31 @@ pub(crate) fn stopped_after<T: Send + 'static>(passed: usize, op: impl FnOnce() 
     (pause, handle)
 }
 
-/// Stops the calling thread here, once, if a test armed it, until the test
+/// [`stopped_after`], with a second stop armed for once the first is
+/// released: the thread then goes on past `then_passed` more pause points
+/// and stops at the one after them. Hands back both stops and the thread;
+/// the second is waited for with [`Pause::reached`].
+pub(crate) fn stopped_twice<T: Send + 'static>(
+    passed: usize,
+    then_passed: usize,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> (Arc<Pause>, Arc<Pause>, JoinHandle<T>) {
+    let (first, second) = (Arc::new(Pause::default()), Arc::new(Pause::default()));
+    let (armed, then) = (Arc::clone(&first), Arc::clone(&second));
+    let handle = thread::spawn(move || {
+        PASSING.with(|count| count.set(passed));
+        ARMED.with(|slot| *slot.borrow_mut() = Some(armed));
+        THEN.with(|slot| *slot.borrow_mut() = Some((then_passed, then)));
+        op()
+    });
+    assert!(first.reached(&handle), "the stopped operation reaches its first pause point");
+    (first, second, handle)
+}
+
+/// Stops the calling thread here, if a test armed it, until the test
 /// releases it; on any other thread it does nothing. An armed thread still
-/// passing pause points goes on past this one.
+/// passing pause points goes on past this one, and a thread armed for a
+/// second stop is armed for it as the first releases it.
 pub(crate) fn pause_point() {
     let passing = PASSING.with(|count| {
         let left = count.get();
@@ -158,6 +181,10 @@ pub(crate) fn pause_point() {
     pause.reached.store(true, Ordering::SeqCst);
     while !pause.released.load(Ordering::SeqCst) {
         thread::park();
+    }
+    if let Some((passed, then)) = THEN.with(|slot| slot.borrow_mut().take()) {
+        PASSING.with(|count| count.set(passed));
+        ARMED.with(|slot| *slot.borrow_mut() = Some(then));
     }
 }
 

@@ -801,10 +801,14 @@ impl CacheCore {
                 continue;
             };
             let pending = entry_word(fp, g, f) | ENTRY_PENDING;
+            #[cfg(test)]
+            crate::test_races::pause_point();
             if bucket[slot].compare_exchange(0, pending, Ordering::SeqCst, Ordering::Relaxed).is_err() {
                 continue;
             }
             note!(self, CacheEntered, b * 8 + slot, form form, pending, 0);
+            #[cfg(test)]
+            crate::test_races::pause_point();
             if self.settle(b, slot, pending, f, frame_word(g, current_pid(), LIVE)) {
                 if !evicted {
                     self.header().len.fetch_add(1, Ordering::AcqRel);
@@ -836,9 +840,10 @@ impl CacheCore {
     /// winner for its writer, so no put waits on another. Every load and swap
     /// here is in one order with every publish, and every put reads the
     /// bucket after it publishes, so of two puts of the key one sees the
-    /// other; a swap that finds its word changed reads the bucket again. The
-    /// read is [`fingerprint_mask`]'s pass over the bucket and then a load of
-    /// each word it names.
+    /// other; a swap that finds its word changed reads the bucket again, and
+    /// so does a comparison whose entry has left its word, since what
+    /// replaced it may be the key's. The read is [`fingerprint_mask`]'s pass
+    /// over the bucket and then a load of each word it names.
     ///
     /// The frame `own` changes only once the entry has left its word for
     /// good: committed and taken out; given up and taken back, which marks
@@ -876,10 +881,16 @@ impl CacheCore {
                 if e == 0 || fp_of(e) != fp || e & ENTRY_STATE == ENTRY_GIVEN_UP {
                     continue;
                 }
+                #[cfg(test)]
+                crate::test_races::pause_point();
                 match self.entry_holds(e, own) {
                     Some(true) => {}
-                    Some(false) => continue,
-                    None => continue 'read,
+                    // An entry whose frame does not hold the key may have
+                    // left its word to one that does, a replacement entered
+                    // since the word was read: a word that changed is read
+                    // again with the rest.
+                    Some(false) if bucket[i].load(Ordering::SeqCst) == e => continue,
+                    Some(false) | None => continue 'read,
                 }
                 if e & ENTRY_STATE == 0 {
                     note!(self, CacheBeaten, b * 8 + i, frame own, e, 0);
@@ -1624,6 +1635,42 @@ mod tests {
         for k in 9_990..10_000u64 {
             assert_eq!(get(&c, k), Some(k), "the newest entries are held");
         }
+        assert_every_frame_accounted(&c);
+        drop(c);
+        remove(&base);
+    }
+
+    /// Two puts of one key look it up while neither has entered an entry.
+    /// The first commits alone; the second enters its pending entry after
+    /// that and stops in its settle holding the first's committed entry, read
+    /// from the bucket. A third put replaces that entry and frees its frame:
+    /// the second, going on, reads the bucket again, finds the third's entry
+    /// and becomes an update of it, so the key is held once.
+    #[test]
+    fn a_put_settling_beside_an_entry_replaced_under_it_is_an_update() {
+        let (c, base) = fresh("replaced", 64);
+        crate::set_trace::name(&[c.trace_name()]);
+        let c = Arc::new(c);
+        // Stops once it has entered its pending entry.
+        let (first, first_put) = {
+            let c = Arc::clone(&c);
+            crate::test_races::stopped_after(1, move || put(&c, 7, 1))
+        };
+        // Stops before it enters its pending entry, and then in its settle,
+        // having read the first's word.
+        let (entering, settling, second_put) = {
+            let c = Arc::clone(&c);
+            crate::test_races::stopped_twice(0, 1, move || put(&c, 7, 2))
+        };
+        first.release();
+        assert_eq!(first_put.join().expect("the first put"), None, "the first put inserts");
+        entering.release();
+        assert!(settling.reached(&second_put), "the second put stops in its settle");
+        assert_eq!(put(&c, 7, 3), Some(1), "the third put replaces the committed entry");
+        settling.release();
+        let second = second_put.join().expect("the second put");
+        assert_eq!(second, Some(3), "the second put updates the third's entry rather than insert the key again:\n{}", crate::set_trace::story(7));
+        assert_eq!(c.len(), 1, "the key is held once:\n{}", crate::set_trace::story(7));
         assert_every_frame_accounted(&c);
         drop(c);
         remove(&base);
