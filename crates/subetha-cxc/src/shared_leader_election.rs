@@ -36,7 +36,6 @@
 //! +-----------------------------+
 //! ```
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -92,7 +91,7 @@ impl From<std::io::Error> for LeaderError {
 }
 
 pub struct SharedLeaderElection {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -124,7 +123,7 @@ impl SharedLeaderElection {
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, LeaderError::LayoutMismatch))?;
         Ok(Self {
-            _file: file, mmap,
+            _file: crate::region_file::MappedFile::kept(file), mmap,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -139,7 +138,7 @@ impl SharedLeaderElection {
                 Self::init_region(ptr)
             })?;
         Ok(Self {
-            _file: file, mmap,
+            _file: crate::region_file::MappedFile::kept(file), mmap,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -179,7 +178,7 @@ impl SharedLeaderElection {
             )));
         }
         Ok(Self {
-            _file: file, mmap,
+            _file: crate::region_file::MappedFile::kept(file), mmap,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

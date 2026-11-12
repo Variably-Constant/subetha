@@ -291,7 +291,7 @@ impl From<std::io::Error> for VecError {
 }
 
 pub struct SharedVec<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: Mapping,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -370,7 +370,7 @@ impl<T: Copy + 'static> SharedVec<T> {
     fn assemble(file: File, mmap: Mapping, capacity: usize, writers: usize) -> Self {
         let table = mmap.as_ptr().wrapping_add(vec_table_offset::<T>(capacity));
         Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             _phantom: PhantomData,

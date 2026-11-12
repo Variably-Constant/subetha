@@ -37,7 +37,6 @@
 //! past it. Helpers for that pattern can layer on top.
 
 use std::cell::UnsafeCell;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -91,7 +90,7 @@ enum PubSubBacking {
     /// In-process anonymous mmap.
     Anon(MmapMut),
     /// File-backed mmap (cross-process via OS page cache).
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named shared-memory mmap (ShmFs locale; cross-process,
     /// RAM-resident).
     Shm(crate::shm_file::ShmFile),
@@ -169,7 +168,7 @@ impl PubSubRing {
         let raw_ptr = mmap.as_mut_ptr();
         header_matches(unsafe { &*(raw_ptr as *const PubSubHeader) }, capacity)?;
         Ok(Self {
-            _backing: PubSubBacking::File(file, mmap),
+            _backing: PubSubBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
         })
     }
@@ -188,7 +187,7 @@ impl PubSubRing {
         )?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: PubSubBacking::File(file, mmap),
+            _backing: PubSubBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
         })
     }
@@ -208,7 +207,7 @@ impl PubSubRing {
         let raw_ptr = mmap.as_mut_ptr();
         header_matches(unsafe { &*(raw_ptr as *const PubSubHeader) }, expected_capacity)?;
         Ok(Self {
-            _backing: PubSubBacking::File(file, mmap),
+            _backing: PubSubBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity: expected_capacity,
         })
     }

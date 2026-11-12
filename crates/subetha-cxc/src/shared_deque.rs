@@ -56,7 +56,6 @@
 //! computation is `b & (capacity - 1)`. Each slot stores exactly
 //! `T::PAYLOAD_BYTES` rounded up to 8-byte alignment.
 
-use std::fs::File;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicI64, AtomicU64, Ordering};
@@ -196,7 +195,7 @@ pub struct SharedDeque<T: Marshal> {
     mmap: MmapMut,
     capacity: usize,
     slot_bytes: usize,
-    _file: File,
+    _file: crate::region_file::MappedFile,
     _phantom: PhantomData<T>,
 }
 
@@ -242,7 +241,7 @@ impl<T: Marshal> SharedDeque<T> {
             (*header_ptr).layout_tag = 0;
         }
         mmap.flush()?;
-        Ok(Self { mmap, capacity, slot_bytes, _file: file, _phantom: PhantomData })
+        Ok(Self { mmap, capacity, slot_bytes, _file: crate::region_file::MappedFile::kept(file), _phantom: PhantomData })
     }
 
     /// Open an existing MMF-backed deque created by another handle.
@@ -285,7 +284,7 @@ impl<T: Marshal> SharedDeque<T> {
             mmap,
             capacity: capacity as usize,
             slot_bytes: slot_bytes as usize,
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             _phantom: PhantomData,
         })
     }

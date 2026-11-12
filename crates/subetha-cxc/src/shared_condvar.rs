@@ -117,7 +117,7 @@ impl From<io::Error> for CondvarError {
 #[allow(dead_code)]
 enum GenBacking {
     Anon(MmapMut),
-    File(std::fs::File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
 }
 
 struct GenAtom {
@@ -161,7 +161,7 @@ impl GenAtom {
         .map_err(|e| crate::mmf_attach::attach_error(e, CondvarError::LayoutMismatch))?;
         let base = mmap.as_mut_ptr();
         let ptr = unsafe { base.add(GEN_OFFSET) as *const AtomicU64 };
-        Ok(Self { backing: GenBacking::File(file, mmap), ptr })
+        Ok(Self { backing: GenBacking::File(crate::region_file::MappedFile::kept(file), mmap), ptr })
     }
 
     fn open_file(path: &Path) -> Result<Self, CondvarError> {
@@ -185,7 +185,7 @@ impl GenAtom {
             )));
         }
         let ptr = unsafe { base.add(GEN_OFFSET) as *const AtomicU64 };
-        Ok(Self { backing: GenBacking::File(file, mmap), ptr })
+        Ok(Self { backing: GenBacking::File(crate::region_file::MappedFile::kept(file), mmap), ptr })
     }
 
     #[inline]

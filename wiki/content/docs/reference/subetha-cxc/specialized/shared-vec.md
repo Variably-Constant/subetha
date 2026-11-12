@@ -259,5 +259,5 @@ A worker writes a snapshot vector; multiple readers index in.
 - Sibling primitive: [Shared Hash Map](../maps/shared-hash-map/) -
   keyed cross-process map.
 - Sibling primitive: [Shared Region](../arenas/shared-region/) -
-  typed slot allocator with reuse; Vec is the simpler
-  append-only variant.
+  typed slot allocator with reuse, read and written plainly; Vec
+  appends and pops at its tail and reads by index.

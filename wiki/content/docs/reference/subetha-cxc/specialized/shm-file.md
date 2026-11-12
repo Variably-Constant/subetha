@@ -16,7 +16,7 @@ backings.
 
 | Platform | Backend |
 |---|---|
-| Linux + macOS | `libc::shm_open` + `ftruncate` + memmap2 via `File::from_raw_fd` |
+| Linux, FreeBSD, macOS | `libc::shm_open` + `ftruncate` + memmap2 via `File::from_raw_fd` |
 | Windows | `windows_sys::CreateFileMappingW(INVALID_HANDLE_VALUE, ...)`, or `OpenFileMappingW` for a region that must exist, + `MapViewOfFile` |
 
 Naming: the caller's logical name is prefixed with `/subetha_` on
@@ -122,9 +122,10 @@ A handle owns the region's name when it made the region, or when it
 was created with `create_named_secured`, unless it gave the name up with
 `keep_name`. Drop:
 
-- Unix: drops the inner `File` (closes the fd), and a handle that owns
-  the name calls `shm_unlink` on it, so a later create with the same
-  name starts fresh. A handle that opened a region another made leaves
+- Unix: the region's descriptor already closed once the region was
+  mapped, since the mapping keeps the memory. A handle that owns the
+  name calls `shm_unlink` on it, so a later create with the same name
+  starts fresh. A handle that opened a region another made leaves
   the name alone, so peers attaching and leaving never stop a later
   process from attaching.
 - Windows: `UnmapViewOfFile` + `CloseHandle`. Windows refcounts
@@ -168,8 +169,8 @@ assert_eq!(&b.as_mut_slice()[0..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shm_file.rs` (1,288 lines, 18 unit
-  tests: create+read/write, two-handles-same-memory, deterministic
+- Source: `crates/subetha-cxc/src/shm_file.rs` (unit tests:
+  create+read/write, two-handles-same-memory, deterministic
   names, namespace prefix selection, an AppContainer name in the
   container's directory, a SID's string form round trip, SIDs outside
   the AppContainer range refused, a container name deriving its SID

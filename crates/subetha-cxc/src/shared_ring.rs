@@ -59,7 +59,6 @@
 //! This is the classic Vyukov MPMC bounded-queue protocol.
 
 use std::cell::UnsafeCell;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -368,14 +367,6 @@ unsafe fn init_ring_layout_raw(ptr: *mut u8, capacity: usize) {
     }
 }
 
-/// Cross-thread / cross-process / disk-persistent MPMC ring.
-///
-/// Payloads must fit in [`PAYLOAD_BYTES`]; larger items must be
-/// chunked by the caller.
-///
-/// `_file` is `None` for rings created via [`SharedRing::create_anon`]
-/// (anonymous in-memory mapping, in-process only) and `Some` for
-/// file-backed rings.
 /// Backing-store discriminator for `SharedRing`. Holds the
 /// underlying memory owner so it stays alive for the lifetime of
 /// the ring; raw byte access goes through `SharedRing::raw_ptr`.
@@ -386,13 +377,17 @@ enum SharedRingBacking {
     /// Anonymous in-process memory.
     Anon(MmapMut),
     /// File-backed (cross-process via page cache).
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named RAM-resident shared memory (cross-process, no page cache).
     Shm(crate::shm_file::ShmFile),
     /// Caller-owned region (huge / large pages, or any `RegionOwner`).
     Region(Box<dyn crate::spsc_ring::RegionOwner>),
 }
 
+/// Cross-thread / cross-process / disk-persistent MPMC ring.
+///
+/// Payloads must fit in [`PAYLOAD_BYTES`]; larger items must be
+/// chunked by the caller.
 pub struct SharedRing {
     _backing: SharedRingBacking,
     raw_ptr: *mut u8,
@@ -555,7 +550,7 @@ impl SharedRing {
         init_ring_layout(&mut mmap, capacity);
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SharedRingBacking::File(file, mmap),
+            _backing: SharedRingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -585,7 +580,7 @@ impl SharedRing {
         header_matches(header, capacity)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SharedRingBacking::File(file, mmap),
+            _backing: SharedRingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -736,7 +731,7 @@ impl SharedRing {
         header_matches(header, expected_capacity)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SharedRingBacking::File(file, mmap),
+            _backing: SharedRingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity: expected_capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),

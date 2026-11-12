@@ -1,11 +1,9 @@
 //! `SharedHandleTable<T>` - cross-process ECS-style slotmap.
 //!
-//! Same architectural shape as the in-process `AdaptiveHandle` /
-//! `Slotmap`, but the slot table lives in a memory-mapped file so
-//! handles are valid across processes. Handle = `(generation: u32,
-//! slot: u32)` packed into a `u64`; generation bumps on every
-//! insert and every remove so stale handles fail visibility check
-//! across the process boundary.
+//! The slot table lives in a memory-mapped file so handles are valid
+//! across processes. Handle = `(generation: u32, slot: u32)` packed
+//! into a `u64`; generation bumps on every insert and every remove so
+//! stale handles fail visibility check across the process boundary.
 //!
 //! # Layout
 //!
@@ -146,7 +144,7 @@ impl From<std::io::Error> for HandleTableError {
 }
 
 pub struct SharedHandleTable<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -252,7 +250,7 @@ impl<T: Copy + 'static> SharedHandleTable<T> {
         ])
         .map_err(HandleTableError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

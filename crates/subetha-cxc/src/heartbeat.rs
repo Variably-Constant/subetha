@@ -23,7 +23,6 @@
 //! Each slot is one cache line so cross-process writes to different
 //! slots never false-share.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -114,7 +113,7 @@ pub const fn heartbeat_file_size(capacity: usize) -> usize {
 /// Cross-process heartbeat registry. Each process opens this and
 /// reserves one slot via [`HeartbeatTable::register`].
 pub struct HeartbeatTable {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -189,7 +188,7 @@ impl HeartbeatTable {
             )));
         }
         Ok(Self {
-            _file: file, mmap, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -204,7 +203,7 @@ impl HeartbeatTable {
             Self::init_region(ptr, capacity)
         })?;
         Ok(Self {
-            _file: file, mmap, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -267,7 +266,7 @@ impl HeartbeatTable {
         ])
         .map_err(HeartbeatError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity: expected_capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity: expected_capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

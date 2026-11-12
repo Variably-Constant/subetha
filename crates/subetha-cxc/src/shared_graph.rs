@@ -14,14 +14,15 @@
 //! # Concurrency
 //!
 //! Single-writer, multi-reader. Reads (neighbors, node_value,
-//! edge_value, iter) are lock-free. Writes (add_node, add_edge,
-//! remove_edge) require external serialization.
+//! edge_endpoints, out_degree) take no lock and do not synchronize with
+//! the writer: `neighbors` is a snapshot, not stable under writes to its
+//! source. Writes (add_node, add_edge, remove_edge) require external
+//! serialization.
 //!
 //! # Safety
 //!
 //! - Bounded capacity at create (both regions).
 //! - SharedRegion's ABA-safe free list backs slot reuse.
-//! - No spin loops, no Drop guards, no atomic underflow risk.
 
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,7 @@ impl<E> EdgeIndex<E> {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct GraphNode<N: Copy + Default + 'static> {
+pub struct GraphNode<N: Copy + 'static> {
     pub value: N,
     pub first_out_edge: u32,
     pub n_out_edges: u32,
@@ -70,7 +71,7 @@ pub struct GraphNode<N: Copy + Default + 'static> {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct GraphEdge<E: Copy + Default + 'static> {
+pub struct GraphEdge<E: Copy + 'static> {
     pub value: E,
     pub dst: u32,
     pub next_in_src_list: u32,
@@ -128,8 +129,8 @@ fn edges_path(base: &Path) -> PathBuf {
 }
 
 pub struct SharedGraph<
-    N: Copy + Default + 'static,
-    E: Copy + Default + 'static,
+    N: Copy + 'static,
+    E: Copy + 'static,
 > {
     nodes: SharedRegion<GraphNode<N>>,
     edges: SharedRegion<GraphEdge<E>>,
@@ -139,8 +140,8 @@ pub struct SharedGraph<
 }
 
 impl<
-    N: Copy + Default + Send + Sync + 'static,
-    E: Copy + Default + Send + Sync + 'static,
+    N: Copy + Send + Sync + 'static,
+    E: Copy + Send + Sync + 'static,
 > subetha_sidecar::AdaptiveInstance for SharedGraph<N, E> {
     fn header(&self) -> &subetha_core::HandshakeHeader { &self.header_sidecar }
     fn ring(&self) -> &subetha_core::ObservationRing { &self.ring_sidecar }
@@ -149,7 +150,7 @@ impl<
     }
 }
 
-impl<N: Copy + Default + 'static, E: Copy + Default + 'static>
+impl<N: Copy + 'static, E: Copy + 'static>
     SharedGraph<N, E>
 {
     pub fn create(

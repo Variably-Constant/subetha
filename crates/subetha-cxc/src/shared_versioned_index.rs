@@ -728,7 +728,7 @@ pub(crate) struct Index<S: Shape> {
     writes: ChunkPool,
     epochs: Arc<SharedEpochs>,
     mmap: MmapMut,
-    _file: File,
+    _file: crate::region_file::MappedFile,
     layout: Layout,
     ticket_slots: usize,
     shape: S,
@@ -881,7 +881,7 @@ impl<S: Shape> Index<S> {
             writes,
             epochs,
             mmap,
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             layout,
             ticket_slots,
             shape,
@@ -2498,7 +2498,7 @@ mod tests {
     /// many won and how many have published.
     struct Rendezvous {
         mmap: MmapMut,
-        _file: File,
+        _file: crate::region_file::MappedFile,
     }
 
     impl Rendezvous {
@@ -2525,7 +2525,7 @@ mod tests {
 
         fn map(file: File, rounds: usize) -> Self {
             let mmap = unsafe { memmap2::MmapOptions::new().len(rounds * 24).map_mut(&file) }.expect("the rendezvous maps");
-            Self { mmap, _file: file }
+            Self { mmap, _file: crate::region_file::MappedFile::kept(file) }
         }
 
         fn word(&self, round: usize, which: usize) -> &AtomicU64 {

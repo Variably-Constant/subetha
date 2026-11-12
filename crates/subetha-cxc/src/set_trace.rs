@@ -71,6 +71,9 @@ pub(crate) enum What {
     PassRetired,
     /// A pass handed a key published in the sealed round to its caller.
     PassCopied,
+    /// A pass for a move into a list left a published copy of a key that is
+    /// not the first a probe for the key meets.
+    PassSkipped,
     /// A writer raised the hint; `word` is the slot it raised it to.
     HintRaised,
     /// A cache put looked for its key's committed entry; `slot` is the
@@ -124,7 +127,7 @@ pub(crate) enum What {
     ListSwept,
 }
 
-const ALL: [What; 38] = [
+const ALL: [What; 39] = [
     What::Probed,
     What::Claimed,
     What::ClaimLost,
@@ -144,6 +147,7 @@ const ALL: [What; 38] = [
     What::PassGaveUp,
     What::PassRetired,
     What::PassCopied,
+    What::PassSkipped,
     What::HintRaised,
     What::CacheLooked,
     What::CacheEntered,

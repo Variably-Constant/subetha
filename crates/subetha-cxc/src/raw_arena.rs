@@ -286,7 +286,7 @@ pub struct CollectReport {
 }
 
 pub struct RawArena {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     min_class: u32,
@@ -433,7 +433,7 @@ impl RawArena {
         let blocks_offset = (bitmaps_offset + next * size_of::<AtomicU64>()).next_multiple_of(64);
         let collector = unsafe { HolderTable::from_ptr(mmap.as_ptr().add(COLLECTOR_OFFSET), 1) };
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             min_class,

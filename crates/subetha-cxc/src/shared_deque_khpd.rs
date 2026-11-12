@@ -67,7 +67,6 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
@@ -323,7 +322,7 @@ pub struct StealResult {
 /// MMF-backed K-axis Hierarchical Publication Deque. Single owner,
 /// arbitrarily many thieves.
 pub struct SharedDequeKhpd {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     capacity_mask: i64,
@@ -386,7 +385,7 @@ impl SharedDequeKhpd {
         mmap.flush()?;
 
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,
@@ -430,7 +429,7 @@ impl SharedDequeKhpd {
             .into());
         }
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,

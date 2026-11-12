@@ -411,7 +411,7 @@ struct Found {
 
 /// One cache, mapped.
 pub(crate) struct CacheCore {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     base: *mut u8,
     shape: Shape,
@@ -435,7 +435,7 @@ impl CacheCore {
 
     fn from_parts(file: File, mut mmap: MmapMut, shape: Shape) -> Self {
         let base = mmap.as_mut_ptr();
-        Self { _file: file, mmap, base, shape, bucket_mask: shape.bucket_count - 1 }
+        Self { _file: crate::region_file::MappedFile::kept(file), mmap, base, shape, bucket_mask: shape.bucket_count - 1 }
     }
 
     /// A cache claims a frame another process filled with a 16-byte swap; a

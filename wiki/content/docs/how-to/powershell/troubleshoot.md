@@ -85,9 +85,22 @@ In Windows PowerShell 5.1 the runtime of the first module built with
 PWRS serves every PWRS module imported after it, so whether the second
 imports depends on the `cargo-pwrs` that built the first.
 
-This module is built by `cargo-pwrs` 1.0.0, and it cannot share a
-session with a module built by `cargo-pwrs` 0.8.0 or earlier, in either
-order. Imported after the older module, it fails with:
+This module is built by `cargo-pwrs` 1.1.0. Imported after a module
+built by `cargo-pwrs` 1.0.0, it fails with:
+
+```
+pwrs_module_init failed with status 4 (runtime ABI 1)
+```
+
+since the 1.0.0 runtime's host table is shorter than the one this
+module needs. Imported first, it serves the 1.0.0 module, which goes on
+working, so import this module before one built by 1.0.0. PWRS records
+this in its
+[1.1.0 changelog](https://github.com/Variably-Constant/PWRS/blob/main/CHANGELOG.md).
+
+It cannot share a session with a module built by `cargo-pwrs` 0.8.0 or
+earlier, in either order. Imported after the older module, it fails
+with:
 
 ```
 Could not load type 'Pwrs.RustJobSourceAdapter'
@@ -96,8 +109,8 @@ Could not load type 'Pwrs.RustJobSourceAdapter'
 since its shell's job source adapter derives from a class the older
 runtime does not have. Imported first, it makes the older module's
 cmdlets fail with a `TypeLoadException` naming `get_PwrsCmdletId`, since
-1.0.0's runtime names those members differently. PWRS records both in
-its
+runtimes from 1.0.0 on name those members differently. PWRS records both
+in its
 [1.0.0 changelog](https://github.com/Variably-Constant/PWRS/blob/main/CHANGELOG.md).
 
 When one of two modules was built by `cargo-pwrs` 0.1.8 or earlier and

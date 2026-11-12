@@ -126,7 +126,7 @@ pub fn hll_file_size(precision: u8) -> usize {
 }
 
 pub struct SharedHyperLogLog {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     precision: u8,
     m: u32,
@@ -195,7 +195,7 @@ impl SharedHyperLogLog {
         .map_err(HLLError::LayoutMismatch)?;
         let m = hdr.m;
         Ok(Self {
-            _file: file, mmap, precision, m,
+            _file: crate::region_file::MappedFile::kept(file), mmap, precision, m,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

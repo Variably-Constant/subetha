@@ -97,7 +97,7 @@ impl From<std::io::Error> for BitVecError {
 }
 
 pub struct SharedBitVec {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity_bits: usize,
     word_count: usize,
@@ -183,7 +183,7 @@ impl SharedBitVec {
         .map_err(BitVecError::LayoutMismatch)?;
         let word_count = hdr.word_count as usize;
         Ok(Self {
-            _file: file, mmap, capacity_bits, word_count,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity_bits, word_count,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

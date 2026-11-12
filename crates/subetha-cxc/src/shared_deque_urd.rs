@@ -53,7 +53,6 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -219,7 +218,7 @@ pub struct DrainResult {
 /// MMF-backed UMWAIT Rendezvous Deque. Single owner, N
 /// pre-configured thieves.
 pub struct SharedDequeUrd {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     n_mailboxes: usize,
     wait_strategy: WaitStrategy,
@@ -281,7 +280,7 @@ impl SharedDequeUrd {
         let wait_strategy = WaitStrategy::pick();
         let publish_strategy = PublishStrategy::pick();
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             n_mailboxes,
             wait_strategy,
@@ -328,7 +327,7 @@ impl SharedDequeUrd {
         let wait_strategy = WaitStrategy::pick();
         let publish_strategy = PublishStrategy::pick();
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             n_mailboxes,
             wait_strategy,

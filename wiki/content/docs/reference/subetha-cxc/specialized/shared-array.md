@@ -24,15 +24,16 @@ span is readable as one slice.
 > sees a half-written element. That is the right trade for something
 > written while it is read, and pure cost for a table baked once and
 > never written again: a 12-byte row costs 64 bytes of file in a slab
-> and 128 in a vec, so a 3.5 MB table lands at 18 MB or 37 MB. Here 1000
-> elements of 12 bytes occupy 64 + 12,000 bytes on disk, header
+> and 128 in a vec, so a 3.5 MB table lands at 18.6 MB or 37.1 MB. Here
+> 1000 elements of 12 bytes occupy 64 + 12,000 bytes on disk, header
 > included.
 
 **Constraints (read first):**
 
-- **One writer, then seal.** `seal()` flushes, sets the flag, and flushes
-  again, so a reader that sees the seal sees the data behind it. Every
-  later write is refused through any handle, in any process.
+- **One writer, then seal.** `seal()` flushes, sets the flag with
+  Release, and flushes again, so a reader that sees the seal through
+  `is_sealed` sees the data behind it. Every later write is refused
+  through any handle, in any process.
 - **A reader attached before the seal sees whatever the writer has
   reached.** There is no per-element version, so there is no torn-read
   detection; this primitive is for a table read after it is finished.

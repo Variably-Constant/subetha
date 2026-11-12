@@ -162,7 +162,7 @@ enum RecordBacking {
     /// On Windows `identity` is the file's identity, which names the
     /// notifiers' events.
     File {
-        _file: std::fs::File,
+        _file: crate::region_file::MappedFile,
         mmap: memmap2::MmapMut,
         #[cfg(windows)]
         identity: String,
@@ -236,7 +236,7 @@ impl NotifyRecordHandle {
         let identity = file_identity(&file)?;
         Ok(Self {
             backing: RecordBacking::File {
-                _file: file,
+                _file: crate::region_file::MappedFile::kept(file),
                 mmap,
                 #[cfg(windows)]
                 identity,

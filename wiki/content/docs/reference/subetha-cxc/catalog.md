@@ -147,9 +147,9 @@ Less common shapes for specific workloads.
 | `SharedTimePointTile<T>` | BSPA + Versioned tile (16-slot snapshot-isolation scan) | Time-point queries over a small set of slots; SIMD lane mask scan | [Shared Time Point](specialized/shared-time-point/) |
 | `SharedNaNValue` | 64-bit NaN-boxed heterogeneous value cell | Pack a small typed value (int / float / short string) into one f64 slot | [Shared NaN Value](specialized/shared-nan-value/) |
 | `SharedNaNTaggedValue` | NaN-boxed value where the pointer bits identify the payload type | Polymorphic value cell with no out-of-line type tag | [Shared NaN-Tagged Value](specialized/shared-nan-tagged-value/) |
-| `SharedGraph<N, E>` | Cross-process directed graph | Cross-process graph adjacency; nodes and edges in one MMF | [Shared Graph](specialized/shared-graph/) |
-| `SharedUniversal<T>` | Layer-2 cross-process container that adapts strategy | Single container that auto-picks among the IPC families based on observed load | [Shared Universal](specialized/shared-universal/) |
-| `SharedTopologyMap` | K_process axis observer + recommendation surface | Watch peer-process distribution; surface placement hints for cross-process work | [Shared Topology Map](specialized/shared-topology-map/) |
+| `SharedGraph<N, E>` | Cross-process directed graph | Cross-process graph adjacency; nodes and edges in two MMF files | [Shared Graph](specialized/shared-graph/) |
+| `SharedUniversal<T>` | Cross-process set that moves between a list and a map | A set many processes add to and test, whose work shifts from inserts to lookups | [Shared Universal](specialized/shared-universal/) |
+| `SharedTopologyMap` | Message-flow observer + recommendation surface | Watch which processes send to which; get a transport topology recommended for them | [Shared Topology Map](specialized/shared-topology-map/) |
 | `KTowerCascade<T, DEPTH>` | Recursive pow2-of-pow2 cascading container | Multi-resolution indexed access; each tower level halves resolution | [K-Tower Cascade](coordination-types/k-tower-cascade/) |
 | `SharedUmbraPointer<T>` | Cross-process content-prefixed pointer | Pointer comparisons that short-circuit on content prefix before deref | [Shared Umbra Pointer](specialized/shared-umbra-pointer/) |
 

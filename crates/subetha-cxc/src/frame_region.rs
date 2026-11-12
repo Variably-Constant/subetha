@@ -17,7 +17,6 @@
 //! and is handed to the next allocation regardless of which consumer
 //! freed it, so no FIFO bookkeeping is needed across consumers.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -93,7 +92,7 @@ const fn tags_bytes(block_count: usize) -> usize {
 #[allow(dead_code)]
 enum RegionBacking {
     Anon(MmapMut),
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     Shm(crate::shm_file::ShmFile),
 }
 
@@ -191,7 +190,7 @@ impl FrameRegion {
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         unsafe { init_region(mmap.as_mut_ptr(), block_size, block_count) };
         let raw_ptr = mmap.as_mut_ptr();
-        Ok(Self::from_parts(RegionBacking::File(file, mmap), raw_ptr, block_size, block_count))
+        Ok(Self::from_parts(RegionBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, block_size, block_count))
     }
 
     /// Open an existing file-backed region. Validates the header.
@@ -212,7 +211,7 @@ impl FrameRegion {
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::check_header(mmap.as_ptr(), block_size, block_count)?;
         let raw_ptr = mmap.as_mut_ptr();
-        Ok(Self::from_parts(RegionBacking::File(file, mmap), raw_ptr, block_size, block_count))
+        Ok(Self::from_parts(RegionBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, block_size, block_count))
     }
 
     /// Build a region on a named RAM-resident shared-memory backing.
@@ -390,7 +389,7 @@ impl FrameRegion {
         .map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         Self::check_header(mmap.as_ptr(), block_size, block_count)?;
         let raw_ptr = mmap.as_mut_ptr();
-        Ok(Self::from_parts(RegionBacking::File(file, mmap), raw_ptr, block_size, block_count))
+        Ok(Self::from_parts(RegionBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, block_size, block_count))
     }
 
     /// Lay the region out, or finish a layout another handle began, so it
@@ -529,6 +528,7 @@ impl FrameRegion {
             // Both tests compare with EXHAUSTED, so one compare's flags serve
             // them; above it is NIL, the empty list.
             if idx < EXHAUSTED {
+                debug_assert!((idx as usize) < self.block_count, "the free list's head names block {idx} of {}", self.block_count);
                 let next = self.next_link(idx).load(Ordering::Acquire);
                 let new_head = pack(counter.wrapping_add(1), next);
                 if self.header().free_head.compare_exchange(
@@ -604,6 +604,7 @@ impl FrameRegion {
     /// Copy `payload` into block `idx`. Caller guarantees
     /// `payload.len() <= block_size`.
     pub fn write_block(&self, idx: u32, payload: &[u8]) {
+        debug_assert!((idx as usize) < self.block_count, "a write to block {idx} of {}", self.block_count);
         debug_assert!(payload.len() <= self.block_size);
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -629,6 +630,7 @@ impl FrameRegion {
 
     /// Copy `len` bytes out of block `idx` into `out` (appended).
     pub fn read_block_into(&self, idx: u32, len: usize, out: &mut Vec<u8>) {
+        debug_assert!((idx as usize) < self.block_count, "a read of block {idx} of {}", self.block_count);
         debug_assert!(len <= self.block_size);
         out.reserve(len);
         unsafe {

@@ -109,7 +109,7 @@ pub const fn versioned_chain_file_size(capacity: usize) -> usize {
 }
 
 pub struct SharedVersionedChain<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -209,7 +209,7 @@ impl<T: Copy + 'static> SharedVersionedChain<T> {
         ])
         .map_err(ChainError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

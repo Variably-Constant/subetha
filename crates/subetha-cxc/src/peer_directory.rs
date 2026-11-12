@@ -37,7 +37,6 @@
 //! contract makes registration fallible. Slots recycle on release, so
 //! the ceilings bound concurrent peers, not lifetime attachments.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomOrd};
 
@@ -100,7 +99,7 @@ pub const fn peer_directory_size() -> usize {
 #[allow(dead_code)]
 enum DirBacking {
     Anon(MmapMut),
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     Shm(crate::shm_file::ShmFile),
 }
 
@@ -166,7 +165,7 @@ impl PeerDirectory {
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         let raw_ptr = mmap.as_mut_ptr();
-        Ok(Self { _backing: DirBacking::File(file, mmap), raw_ptr })
+        Ok(Self { _backing: DirBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr })
     }
 
     /// Reinitialize the directory at `path`, discarding every claim a live peer
@@ -177,7 +176,7 @@ impl PeerDirectory {
             crate::mmf_attach::reset(path.as_ref(), total, |ptr| unsafe { init_dir_layout(ptr) })
                 .map_err(RingError::IoError)?;
         let raw_ptr = mmap.as_mut_ptr();
-        Ok(Self { _backing: DirBacking::File(file, mmap), raw_ptr })
+        Ok(Self { _backing: DirBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr })
     }
 
     /// Open an existing file-backed directory; validates the magic
@@ -204,7 +203,7 @@ impl PeerDirectory {
             )));
         }
         let raw_ptr = mmap.as_ptr() as *mut u8;
-        Ok(Self { _backing: DirBacking::File(file, mmap), raw_ptr })
+        Ok(Self { _backing: DirBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr })
     }
 
     /// Named-shm directory. `create_or_open` semantics: the region is

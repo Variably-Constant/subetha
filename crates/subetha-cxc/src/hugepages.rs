@@ -113,7 +113,7 @@ impl crate::spsc_ring::RegionOwner for HugepageRegion {
 /// `mount -t hugetlbfs nodev <dir>`); the length must be a multiple of
 /// the mount's hugepage size.
 pub struct SharedHugepageRegion {
-    _file: std::fs::File,
+    _file: crate::region_file::MappedFile,
     ptr: *mut u8,
     len: usize,
     path: PathBuf,
@@ -183,7 +183,7 @@ impl SharedHugepageRegion {
             return Err(crate::layout::Mismatch::new("length", actual, len as u64).into());
         }
         let ptr = Self::map(&file, len)?;
-        Ok(Self { _file: file, ptr, len, path, owner })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), ptr, len, path, owner })
     }
 
     /// Truncate the hugetlbfs file at `path` to a zeroed region of
@@ -206,7 +206,7 @@ impl SharedHugepageRegion {
             .open(&path)?;
         file.set_len(len as u64)?;
         let ptr = Self::map(&file, len)?;
-        Ok(Self { _file: file, ptr, len, path, owner: true })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), ptr, len, path, owner: true })
     }
 
     /// Open an existing hugetlbfs region (a second process) and map it.
@@ -229,7 +229,7 @@ impl SharedHugepageRegion {
             return Err(crate::layout::Mismatch::new("length", actual, len as u64).into());
         }
         let ptr = Self::map(&file, len)?;
-        Ok(Self { _file: file, ptr, len, path, owner: false })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), ptr, len, path, owner: false })
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {

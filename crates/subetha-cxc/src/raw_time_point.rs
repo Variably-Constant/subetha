@@ -90,7 +90,7 @@ impl From<TileError> for RawTileError {
 }
 
 pub struct RawTimePointTile {
-    _file: std::fs::File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     payload_size: usize,
 }
@@ -112,7 +112,7 @@ impl RawTimePointTile {
         // access below stays inside it.
         let mmap = unsafe { MmapMut::map_mut(&file) }
             .map_err(|e| RawTileError::Tile(TileError::IoError(e)))?;
-        Ok(Self { _file: file, mmap, payload_size })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), mmap, payload_size })
     }
 
     /// Create the tile at `path`, or attach to one already there.

@@ -156,7 +156,7 @@ where
     V: Copy + Default + 'static,
 {
     lanes: Vec<VersionedBTreeMap<K, V>>,
-    _claims_file: Option<std::fs::File>,
+    _claims_file: Option<crate::region_file::MappedFile>,
     _claims_mmap: MmapMut,
     claims: HolderTable,
 }
@@ -256,7 +256,7 @@ where
         .map_err(LanedError::LayoutMismatch)?;
         let base = unsafe { mmap.as_ptr().add(size_of::<LanesHeader>()) };
         let claims = unsafe { HolderTable::from_ptr(base, lanes) };
-        Ok(Self { lanes: lanes_vec, _claims_file: file, _claims_mmap: mmap, claims })
+        Ok(Self { lanes: lanes_vec, _claims_file: file.map(crate::region_file::MappedFile::kept), _claims_mmap: mmap, claims })
     }
 
     /// Lanes this map holds.

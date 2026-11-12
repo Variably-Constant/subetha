@@ -49,7 +49,6 @@
 //! No heal_stuck_slot equivalent is needed or possible here.
 
 use std::cell::UnsafeCell;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -132,7 +131,7 @@ enum SpscBacking {
     /// Anonymous in-process memory.
     Anon(MmapMut),
     /// File-backed (cross-process via page cache).
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named RAM-resident shared memory (cross-process, no page cache).
     Shm(crate::shm_file::ShmFile),
     /// Caller-owned region (huge / large pages, or any `RegionOwner`).
@@ -285,7 +284,7 @@ impl SpscRingCore {
         Self::header_matches(header, capacity)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SpscBacking::File(file, mmap),
+            _backing: SpscBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
         })
     }
@@ -304,7 +303,7 @@ impl SpscRingCore {
         )?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SpscBacking::File(file, mmap),
+            _backing: SpscBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
         })
     }
@@ -320,7 +319,7 @@ impl SpscRingCore {
         Self::header_matches(header, expected_capacity)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SpscBacking::File(file, mmap),
+            _backing: SpscBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity: expected_capacity,
         })
     }

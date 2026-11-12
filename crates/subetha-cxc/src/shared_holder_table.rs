@@ -88,7 +88,7 @@ impl std::error::Error for SharedHolderError {
 
 /// A holder table backed by a file of its own.
 pub struct SharedHolderTable {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     _mmap: MmapMut,
     table: HolderTable,
     capacity: usize,
@@ -231,7 +231,7 @@ impl SharedHolderTable {
             )));
         }
         let table = unsafe { view(&mmap, capacity) };
-        Ok(Self { _file: file, _mmap: mmap, table, capacity })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), _mmap: mmap, table, capacity })
     }
 
     /// The view the rest of this crate takes, for a caller that already

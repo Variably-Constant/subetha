@@ -70,7 +70,7 @@ enum Claim {
 }
 
 pub struct RawHashMap {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     cap_mask: usize,
@@ -230,7 +230,7 @@ impl RawHashMap {
             W8Table::unused()
         };
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             cap_mask: capacity.wrapping_sub(1),

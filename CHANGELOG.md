@@ -208,6 +208,23 @@ and earlier list their changes by kind alone.
 
 #### Fixed
 
+- On Linux, FreeBSD and macOS a structure built on a mapped file closes
+  the file's descriptor as soon as the file is mapped, where each handle
+  kept one for its whole life: `SharedCell`, `SharedRegion`,
+  `SharedHashMap` and every other file-backed type, and each piece of a
+  file-backed ring, from its lanes and frame region to its holders table,
+  wakers and notifier record. A region in named shared memory closes its
+  descriptor once mapped too, and only `shm_unlink` removes its name. A
+  mapping keeps its pages without the descriptor, so nothing else
+  changes. On Linux a file-backed ring, made and opened with a blocking
+  ring's wakers and an attached notifier, held 14 descriptors while it
+  lived and holds 1, the notifier's FIFO, which polling needs; LGindows'
+  ring in named shared memory held 10 descriptors on its regions on the
+  side that named it and 9 on the side that opened it, and holds none.
+  Windows is unchanged. A test checks on every Unix that
+  no ring layout and no file-backed structure holds a descriptor on a
+  file it has mapped, and on every platform that nothing is kept once the
+  handles drop.
 - A hash map whose key and value take more than 8 bytes together keeps
   each key in one slot when a remove opens a slot behind an insert. An
   insert of a new key whose walk passed the entry being removed, and an
@@ -402,6 +419,13 @@ and earlier list their changes by kind alone.
 
 #### Breaking
 
+- `SharedUmbraPointer::from_region_alloc_content_prefix` requires
+  `T: Marshal` and takes the prefix from the first 4 bytes of the encoding,
+  as `UmbraPointer::with_content_prefix` does. `UmbraExtension` requires
+  `Marshal`, whose encoding the 7-byte payload now holds, and a TAG of 0 no
+  longer compiles. `SharedUmbraPointer::ext` is safe and returns
+  `Result<Option<E>, MarshalError>`: `Ok(None)` for another tag, `Err` for
+  a shared tag whose payload does not decode.
 - `MapHeader`'s public field `removals` is gone: `removes` holds the
   removes begun, counted from bit 20, and the removes in flight, below
   it. The header's size and the map file's format are unchanged, and a
@@ -673,6 +697,10 @@ and earlier list their changes by kind alone.
 
 #### Added
 
+- `Marshal::marshal_prefix` writes the first bytes of an encoding, without
+  building the rest for an array or a pair, and
+  `subetha_core::marshal::encoded_prefix` gives the first 4 as a `u32`, which
+  both Umbra pointers take their content prefix from.
 - `VersionedChain::fork`: a second chain sharing a chain's history, one
   reference-count step, with a push to either reaching only that one.
 - `BloomCascade`, `VectorClockPointer` and `RaspBatch` declare a
@@ -910,6 +938,13 @@ and earlier list their changes by kind alone.
 
 #### Fixed
 
+- `SharedUmbraPointer` read uninitialized memory on safe calls: a content
+  prefix or `set_ext` of a type with padding read the padding bytes, and
+  `ext` read its value from a byte buffer at any alignment. Both now go
+  through the `Marshal` encoding.
+- `SharedArray`'s seal is an atomic store with Release and `is_sealed` an
+  Acquire load, so a reader that sees the seal sees the data on weakly
+  ordered hardware too. `ArrayHeader::sealed` is an `AtomicU64`.
 - Dropping a long `VersionedChain` overflowed the stack: its nodes dropped
   recursively, so 200,000 of them overran a 128 KiB thread stack. They now
   free in a loop, on a fixed stack at any length.
@@ -1341,7 +1376,7 @@ and earlier list their changes by kind alone.
   which also refuse a `UInt64` count above 9223372036854775807; power of
   two capacities and alignments, `-FalsePositiveRate`, `-Epsilon` and
   `-Delta` inside the open interval (0, 1), and seconds that are finite
-  and not negative are PoWerRuSt 1.0.0's `validate_with` checks, whose
+  and not negative are PoWerRuSt's `validate_with` checks, whose
   message ends in SubEtha's own text. A script that catches one of these
   by `SubEthaArgument` catches the binding error instead; arguments that
   disagree with one another, and method arguments, are still refused as
@@ -1472,13 +1507,15 @@ and earlier list their changes by kind alone.
   publishing it once the system has handed the writer's pid to another
   process: the store's arena records each writer's process start time
   beside its pid.
-- The module is built with PoWerRuSt and cargo-pwrs 1.0.0, where 0.6.0
+- The module is built with PoWerRuSt and cargo-pwrs 1.1.0, where 0.6.0
   was built with 0.3.2; building it from source needs Rust 1.96, as the
   rest of the workspace does. In Windows PowerShell 5.1, where the first
-  PWRS module a session imports serves every later one, it cannot share a
-  session with a module built by cargo-pwrs 0.8.0 or earlier, in either
-  order: the module imported second fails with a `TypeLoadException`, as
-  the troubleshooting page describes.
+  PWRS module a session imports serves every later one, it fails to
+  import after a module built by cargo-pwrs 1.0.0, with
+  `pwrs_module_init failed with status 4`, and imports first without
+  trouble; it cannot share a session with a module built by cargo-pwrs
+  0.8.0 or earlier, in either order, the module imported second failing
+  with a `TypeLoadException`. The troubleshooting page describes both.
 - `SubEtha.Region` is a `System.IO.Stream` over the bytes from its first
   slot to the end of its last, through PoWerRuSt 0.8.0's `base`:
   `StreamReader`, `CopyTo` and every other stream reader read it in
@@ -2027,6 +2064,68 @@ and earlier list their changes by kind alone.
 
 #### Fixed
 
+- The `SharedUmbraPointer` page says a zeroed slot is slot 0 and not NIL,
+  and no longer calls the pointer in-process only or says its prefix sits at
+  the in-process offset. Its construction figure measured a region's refused
+  allocation, since the bench ran the region out of slots, and its working
+  sets confused KB with KiB. `coordination.md` no longer describes a 16-byte
+  prefix with a fallback, or op kinds the pointer does not record. The
+  `SharedNaNValue` page no longer says V8 boxes values in NaNs. Two pages lose
+  stray formatting left in their text.
+- `SharedRing`'s API page carries its description, which sat on a private
+  type beside it together with a sentence about a field the ring does not
+  have.
+- The `SharedCell` page describes the cell as it is: any number of
+  processes write and read it at once, a write fills a buffer that is not
+  current and publishes it with one compare-and-swap of the head, the
+  payload is up to 56 bytes, and `load` and `compare_and_set` read and
+  update by generation, where the page described a 52-byte cell under a
+  SeqLock with one writer. The cells family page shows the read that
+  checks the head again. The heartbeat page describes each slot's
+  identity word, a register that claims and publishes it by
+  compare-and-swap, and a snapshot that retries only when the slot was
+  vacated, where it described a `seq_version` SeqLock the table does not
+  have.
+- The `SharedSlab` page describes each slot's pair of buffers and its
+  head, any number of writers per slot taking its claim in turn, and a
+  168-byte record's 384-byte slot, where it described a per-slot SeqLock
+  with one writer and a 192-byte slot. The `SharedVersionedSlab` page puts
+  that record at `D = 4` in a 1536-byte slot, not 768, and says two
+  writers on one slot can lose a version with nothing reporting it.
+- The `SharedRegion` page says `allocate` and `free` are lock-free while a
+  slot is read and written plainly, so a read racing a write of the same
+  slot can tear, and that an `OffsetPtr` carries no generation, so a
+  pointer kept past `free` reads whatever the slot holds next. It no
+  longer names `SharedLinkedList` and `SharedTreiberStack` as built on the
+  region or asks `T` for `Default`. The `SharedStringArena` page says an
+  intern that overflows can make a smaller one racing it refuse `Full`
+  with room left, and that `clear` wants the arena to itself; the
+  `SharedHandleTable` page no longer compares itself with an
+  `AdaptiveHandle::Slotmap`.
+- The `SharedGraph` page says its reads take no ordering against the
+  writer and that nodes and edges live in two files. The `SharedTimePoint`
+  page says a lane reads as occupied from an insert's claim, at its
+  previous version, and that a value over 8 bytes can tear. The
+  `SharedTopologyMap` page describes a message-flow observer, not a
+  K_process axis, gives `recommend`, `stats` and `publish_recommendation`
+  as O(N²), and says what `read_recommendation` answers before anything
+  is published; the catalog and the family index describe both types the
+  same way. The `SharedVersionedChain` page says a node goes back on the
+  free list only from a push that lost its CAS and from `clear()`, which
+  wants the chain to itself. The `SharedArray` page says `seal` sets the
+  flag with Release. The `SharedNaNValue` page says an x86 invalid
+  operation produces the boxed prefix, which reads as nil, so `from_f64`
+  canonicalizes every NaN. The `ShmFile` page lists FreeBSD among the
+  systems that back a region with `shm_open`. These pages drop the source
+  line numbers and line counts that had drifted from the code.
+- The `SharedUniversal` page describes the set as it is: one lock-free
+  table per strategy that any number of processes write and migrate at
+  once, a move that seals the state word and is run to its end by whoever
+  meets it, `MigrationRaced`, and its state and table files, where it
+  described a single-writer migration between a `SharedVec` and a
+  `SharedHashMap` that asked `T` for `Hash`. The catalog and the family
+  index call it a set that moves between a list and a map, not a container
+  that picks among the IPC families.
 - The citations page no longer says Tiger Lake and AMD Zen 5 have WAITPKG,
   which they do not: they have `MOVDIR64B`. The `SharedDequeUrd` page says
   the same. The page gains the sources the code names and it did not list:
@@ -2202,6 +2301,53 @@ and earlier list their changes by kind alone.
   fast the receiving clock runs against the sending one, in microseconds
   gained per microsecond, the units of the trend, as
   `TemporalSensor::skew` computes it.
+
+### Known issues
+
+- This release was tested on Windows and on Linux under WSL2. FreeBSD was
+  not run, and neither was the vsock loopback check, which needs a vsock
+  host. The PowerShell Gallery module carries no FreeBSD native, so
+  FreeBSD's PowerShell users stay on 0.6.0 for this version.
+- An `AdaptiveIpc` handle used by several threads at once sends through
+  producer slot 0 and receives through consumer slot 0 of lanes made for
+  one producer and one consumer, so items can be lost or delivered
+  twice. Give each thread a handle of its own.
+- An `AdaptiveRing` whose peers leave until it changes shape can keep
+  its last producer on a lane of the old shape that no consumer drains,
+  and that producer's send then answers Full forever. The ring's test
+  `nothing_published_is_lost_as_the_peers_leave` hung this way on FreeBSD
+  in about half of its rounds under a loaded host. The cause is not
+  specific to FreeBSD.
+- The lock-free `SharedSlab` and `SharedReservoirSampler` measured slower
+  than 0.6.0's on an AMD Zen 3 host under Linux. A slab `get` takes 1.67
+  times as long and a scattered `get` 2.42 times. A reservoir `record`
+  past capacity takes 1.034 times as long, and a `record` of a 56-byte
+  value under capacity 1.069 times. In return, no reader waits on a
+  writer, and a writer that dies mid-write no longer leaves its readers
+  spinning.
+- `HandshakeHeader::drain` and `MigrationGuard::wait_quiescent` wait
+  forever on an operation whose process died inside it.
+- `SharedHashMap`, `SharedOnceCell`, `SharedLruCache`, `SharedUniversal`,
+  `SharedVersionedIndex` and `fork_arena::SharedHandle` read keys and
+  values as their raw bytes and ask only for `Copy`. A type with padding
+  bytes, such as `(u8, u32)`, reads uninitialized memory, which is
+  undefined behavior, and two equal keys can hash differently, so a
+  lookup misses. Use types without padding: integers, arrays of them, and
+  `#[repr(C)]` structs whose fields leave no gaps.
+- `SharedTimePointTile`, and Python's and PowerShell's `TimePointTile`
+  over it, mark a lane occupied as soon as an insert claims it. Until
+  that insert stores its own version, the lane reads at its previous
+  version, which on a fresh tile is 0 and so visible at every snapshot.
+  A value over 8 bytes read during an insert into its lane can be torn,
+  and a writer that dies mid-insert leaves its lane that way.
+- `SharedHandleTable`: a `remove` with a stale handle briefly marks the
+  live slot vacant, so a `get` of the live handle at that moment returns
+  `None`, and a `remove` of it fails and leaves the value in place.
+- `SharedGraph` readers take no ordering against the writer. On a weakly
+  ordered processor such as Arm, a walk can follow a list head to an
+  edge not yet visible. On any processor, a read overlapping a write of
+  the same node or edge can see a mixture, and two writers on one source
+  can lose an edge.
 
 ## [0.6.0] - 2026-10-01
 

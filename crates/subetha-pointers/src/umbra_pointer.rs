@@ -114,12 +114,7 @@ impl<T> UmbraPointer<T> {
     pub fn with_content_prefix(value: T) -> Box<UmbraOwner<T>>
     where T: subetha_core::Marshal,
     {
-        let mut encoded = vec![0u8; T::PAYLOAD_BYTES];
-        value.marshal(&mut encoded);
-        let mut bytes = [0u8; 4];
-        let n = encoded.len().min(4);
-        bytes[..n].copy_from_slice(&encoded[..n]);
-        let prefix = u32::from_le_bytes(bytes);
+        let prefix = subetha_core::marshal::encoded_prefix(&value);
         let boxed = Box::new(value);
         let target = Box::into_raw(boxed) as *const T;
         let ptr = unsafe { Self::from_raw(prefix, target) };

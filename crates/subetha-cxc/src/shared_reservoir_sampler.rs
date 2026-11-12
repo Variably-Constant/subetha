@@ -153,7 +153,7 @@ fn next_random_u64() -> u64 {
 }
 
 pub struct SharedReservoirSampler<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -231,7 +231,7 @@ impl<T: Copy + 'static> SharedReservoirSampler<T> {
         ])
         .map_err(ReservoirError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

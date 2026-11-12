@@ -2,9 +2,14 @@
 //! independent `OffsetPtr<T>` references.
 //!
 //! The foundational building block for cross-process pointer-bearing
-//! data structures (BTree nodes, trie nodes, linked lists, any
-//! pointer-graph). Pointers are `OffsetPtr<T> { index: u32 }` which
-//! resolve via `mmap_base + index * size_of::<T>()` in any process.
+//! data structures. Pointers are `OffsetPtr<T> { index: u32 }` which
+//! resolve via the slot array's base `+ index * size_of::<T>()` in any
+//! process.
+//!
+//! Allocation is lock-free; slots are not. `get`, `set` and `free` copy a
+//! whole `T` with no synchronization of their own, so a read racing a
+//! write of the same slot can tear, and a pointer kept past `free` reads
+//! whatever the slot holds next.
 //!
 //! # Layout
 //!
@@ -155,8 +160,8 @@ impl From<std::io::Error> for RegionError {
 }
 
 /// Position-independent pointer to a slot in a SharedRegion. Stable
-/// across processes because the underlying MMF is byte-identical;
-/// adding `mmap_base + ptr.index * size_of::<T>()` resolves in any
+/// across processes because the underlying MMF is byte-identical; the
+/// slot array's base `+ ptr.index * size_of::<T>()` resolves in any
 /// process.
 #[derive(Debug)]
 #[repr(C)]
@@ -222,7 +227,7 @@ pub(crate) fn mark_exhausted(free: &AtomicU64) {
 }
 
 pub struct SharedRegion<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     next_offset: usize,
@@ -334,7 +339,7 @@ impl<T: Copy + 'static> SharedRegion<T> {
             return Err(RegionError::LayoutMismatch(m));
         }
         Ok(Self {
-            _file: file, mmap, capacity, next_offset, slots_offset,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, next_offset, slots_offset,
             bump: crate::bump::Limit::new(capacity as u64),
             _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),

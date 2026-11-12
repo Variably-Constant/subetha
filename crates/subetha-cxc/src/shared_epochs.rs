@@ -161,7 +161,7 @@ impl std::error::Error for EpochError {
 /// The current epoch and every pin held against it, shared by every
 /// process mapped onto the same table.
 pub struct SharedEpochs {
-    _file: Option<File>,
+    _file: Option<crate::region_file::MappedFile>,
     mmap: MmapMut,
     capacity: usize,
     pins: HolderTable,
@@ -219,13 +219,13 @@ impl SharedEpochs {
 
     /// Build the views over the two tables behind the header: pins first,
     /// tickets after them.
-    fn attach(_file: Option<File>, mmap: MmapMut, capacity: usize) -> Self {
+    fn attach(file: Option<File>, mmap: MmapMut, capacity: usize) -> Self {
         let pins_base = unsafe { mmap.as_ptr().add(size_of::<EpochHeader>()) };
         let pins = unsafe { HolderTable::from_ptr(pins_base, capacity) };
         let tickets = unsafe {
             HolderTable::from_ptr(pins_base.add(holder_table_size(capacity)), capacity)
         };
-        Self { _file, mmap, capacity, pins, tickets }
+        Self { _file: file.map(crate::region_file::MappedFile::kept), mmap, capacity, pins, tickets }
     }
 
     /// Lay out an empty table: sizes first, magic last, because

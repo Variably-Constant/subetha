@@ -111,7 +111,7 @@ fn fmix64(mut h: u64) -> u64 {
 }
 
 pub struct SharedCountMinSketch {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     d: u32,
     w: u32,
@@ -190,7 +190,7 @@ impl SharedCountMinSketch {
         ])
         .map_err(CMSError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, d, w,
+            _file: crate::region_file::MappedFile::kept(file), mmap, d, w,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

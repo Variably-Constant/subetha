@@ -80,7 +80,7 @@ pub fn raw_vec_file_size(capacity: usize, writers: usize, layout: &ElementLayout
 }
 
 pub struct RawVec {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: Mapping,
     capacity: usize,
     /// Entries in the writer table, as the handle asked for them.
@@ -163,7 +163,7 @@ impl RawVec {
     fn assemble(file: File, mmap: Mapping, capacity: usize, writers: usize, layout: ElementLayout) -> Self {
         let table = mmap.as_ptr().wrapping_add(raw_vec_table_offset(capacity, &layout));
         Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             writer_slots: writers,

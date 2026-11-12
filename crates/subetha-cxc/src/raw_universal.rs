@@ -351,7 +351,7 @@ pub(crate) struct UniversalCore {
     base: PathBuf,
     capacity: usize,
     element_size: usize,
-    _state_file: File,
+    _state_file: crate::region_file::MappedFile,
     state: MmapMut,
     /// The tables of the generation the set was at when this handle opened it.
     first: Generation,
@@ -365,7 +365,7 @@ impl UniversalCore {
             base: base.to_path_buf(),
             capacity,
             element_size,
-            _state_file: state_file,
+            _state_file: crate::region_file::MappedFile::kept(state_file),
             state,
             first,
             later: SwapCell::new(Later(Vec::new())),
@@ -678,7 +678,9 @@ impl UniversalCore {
             target.begin(next_version);
             let mut cursor = Some(0);
             let mut copied = 0usize;
-            source.close(version, |key| {
+            // The list places keys without probing for them, so a move into it
+            // asks the pass for the first copy of each key alone.
+            source.close(version, to == Strategy::Vec, |key| {
                 copied += 1;
                 self.carry(target, next_version, key, sealed, &mut cursor)
             })?;
@@ -1473,6 +1475,43 @@ mod tests {
             assert_eq!(counts, vec![500; 4], "round {round}: the count each carrier read");
             u.migrate_to(Strategy::Map).expect("back to the map");
         }
+        drop(u);
+        cleanup(&base);
+    }
+
+    /// Two copies of one value published in the map's round, the second yet
+    /// to stand down for the first when a move into the list seals the round
+    /// and runs: the list the move leaves holds the value once.
+    #[test]
+    fn a_move_into_the_list_carries_one_of_two_copies_still_settling() {
+        let base = scratch("move_into_list");
+        cleanup(&base);
+        let u = Arc::new(RawUniversal::create(&base, 64, 8, Strategy::Map).expect("created"));
+        let tables: Vec<usize> = u.core.first.tables.iter().map(SetTable::trace_name).collect();
+        crate::set_trace::name(&tables);
+        // The first writer claims the value's first slot and stops before it
+        // publishes.
+        let (first, first_writer) = {
+            let u = Arc::clone(&u);
+            crate::test_races::stopped(move || u.insert(&le(7)).expect("the first insert"))
+        };
+        // The second passes that claim, publishes its copy in the slot after,
+        // and stops before it looks back at the claim it passed.
+        let (second, second_writer) = {
+            let u = Arc::clone(&u);
+            crate::test_races::stopped_after(1, move || u.insert(&le(7)).expect("the second insert"))
+        };
+        // The first publishes the earlier copy, so two copies stand.
+        first.release();
+        assert!(first_writer.join().expect("the first writer"), "the first copy is the one counted");
+        // A move into the list seals the round and runs to its end while the
+        // second copy has yet to stand down.
+        u.core.seal_and_stop(Strategy::Vec);
+        assert_eq!(u.len().expect("len, which finishes the move first"), 1);
+        second.release();
+        assert!(!second_writer.join().expect("the second writer"), "the second copy stood down");
+        assert_eq!(u.strategy(), Strategy::Vec);
+        assert_eq!(elements(&u), vec![7], "the list holds the value once:\n{}", crate::set_trace::story(7));
         drop(u);
         cleanup(&base);
     }

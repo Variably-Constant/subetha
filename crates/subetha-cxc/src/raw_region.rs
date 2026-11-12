@@ -59,7 +59,7 @@ pub fn raw_region_file_size(capacity: usize, layout: &ElementLayout) -> usize {
 }
 
 pub struct RawRegion {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     layout: ElementLayout,
@@ -197,7 +197,7 @@ impl RawRegion {
         ])
         .map_err(RegionError::LayoutMismatch)?;
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             layout,

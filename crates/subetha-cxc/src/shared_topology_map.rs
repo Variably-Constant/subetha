@@ -1,10 +1,9 @@
-//! `SharedTopologyMap` - K_process axis observer + recommendation
-//! substrate for cross-process message-flow topology selection.
+//! `SharedTopologyMap` - observer and recommendation substrate for
+//! cross-process message-flow topology selection.
 //!
 //! # Architectural role
 //!
-//! The K_process equivalent of intra-process Layer-2 adaptation:
-//! observes the flow pattern between N participating processes
+//! Observes the flow pattern between N participating processes
 //! (per-edge message counts) and recommends one of three
 //! transport topologies based on the observed fan-in / fan-out
 //! statistics:
@@ -150,7 +149,7 @@ pub struct TopologyStats {
 }
 
 pub struct SharedTopologyMap {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     n_nodes: usize,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -273,7 +272,7 @@ impl SharedTopologyMap {
         ])
         .map_err(TopologyError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, n_nodes,
+            _file: crate::region_file::MappedFile::kept(file), mmap, n_nodes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -411,14 +410,14 @@ impl SharedTopologyMap {
     pub fn publish_recommendation(&self) -> TopologyKind {
         let kind = self.recommend();
         let hdr = self.header();
-        hdr.recommendation.store(kind as u32, Ordering::Release);
-        hdr.recommendation_epoch.fetch_add(1, Ordering::Release);
-        // If recommending BroadcastTree, also record the broadcast
-        // root (the source with the highest fan-out).
+        // The root (the source with the highest fan-out) lands before the
+        // recommendation, so a reader that sees BroadcastTree reads it.
         if kind == TopologyKind::BroadcastTree {
             let (_, root) = self.max_fan_out();
             hdr.broadcast_root.store(root, Ordering::Release);
         }
+        hdr.recommendation.store(kind as u32, Ordering::Release);
+        hdr.recommendation_epoch.fetch_add(1, Ordering::Release);
         kind
     }
 

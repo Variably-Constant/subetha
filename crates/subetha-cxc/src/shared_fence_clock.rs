@@ -155,7 +155,7 @@ pub const fn fence_clock_file_size(capacity: usize) -> usize {
 }
 
 pub struct SharedFenceClock {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -240,7 +240,7 @@ impl SharedFenceClock {
         ])
         .map_err(FenceClockError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

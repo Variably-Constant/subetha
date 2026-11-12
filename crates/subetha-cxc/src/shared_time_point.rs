@@ -1,13 +1,16 @@
-//! `SharedTimePointTile<T>` - cross-process BSPA + Versioned tile
-//! with AVX2 SIMD snapshot-isolation scan.
+//! `SharedTimePointTile<T>` - cross-process versioned tile with a SIMD
+//! snapshot-isolation scan.
 //!
-//! Direct lift of the in-process TimePointTile to MMF. The SIMD
-//! code is unchanged because AVX2 instructions operate on memory
-//! addresses identically whether the address is stack-local or
-//! memory-mapped. Cross-process safety comes from atomic insert
-//! (CAS on the occupied bitmap) and atomic version writes; the
-//! SIMD scan is a pure read (no synchronization needed since
-//! version writes are AtomicU64 with Release semantics).
+//! An insert claims a lane by CAS on the occupied bitmap, then writes the
+//! payload, then stores the version with Release. A scan reads the bitmap
+//! and the versions with Acquire and compares a copy of the versions.
+//!
+//! A reader does not synchronize with a writer in the lane it reads.
+//! Between an insert's CAS and its version store the lane reads as
+//! occupied at the version it held before, zero on a fresh tile, and a
+//! payload above 8 bytes read during an insert into its lane can be torn.
+//! A value is exact once its insert has returned and no later insert
+//! takes the lane.
 //!
 //! # Layout
 //!
@@ -95,7 +98,7 @@ impl From<std::io::Error> for TileError {
 }
 
 pub struct SharedTimePointTile<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     _phantom: PhantomData<T>,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -171,7 +174,7 @@ impl<T: Copy + 'static> SharedTimePointTile<T> {
         ])
         .map_err(TileError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -275,12 +278,8 @@ impl<T: Copy + 'static> SharedTimePointTile<T> {
         let versions_base = unsafe {
             self.mmap.as_ptr().add(size_of::<TileHeader>())
         };
-        // The versions are at offset 0 of each VersionedSlot. We
-        // need a contiguous u64 array of versions for the SIMD load;
-        // since slots are 64-byte aligned and versions are at slot
-        // offset 0, a naive gather is needed. For simplicity we
-        // copy into a stack buffer; the bench shows this is still
-        // very fast for 16 entries.
+        // A version sits at offset 0 of its 64-byte slot, so the SIMD
+        // compare works on a contiguous copy of the sixteen.
         let mut versions = [0u64; TILE_CAP];
         for (i, v) in versions.iter_mut().enumerate() {
             let slot = unsafe {

@@ -35,7 +35,6 @@
 //! ring's files alive for ever, and a slow holder cannot have the files
 //! removed under it.
 
-use std::fs::File;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,7 +119,7 @@ impl std::error::Error for HoldersError {
 /// Where a holder table lives.
 enum HoldersRegion {
     /// A file beside a file-backed ring.
-    File { _file: File, mmap: MmapMut, path: PathBuf },
+    File { _file: crate::region_file::MappedFile, mmap: MmapMut, path: PathBuf },
     /// A shared-memory region beside a shm-backed ring. Its name outlives
     /// every hold, as the file does, and goes with
     /// [`RingHolders::unlink_self`]. `None` once that has let the mapping
@@ -161,7 +160,7 @@ impl RingHolders {
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, HoldersError::LayoutMismatch))?;
         let base = mmap.as_ptr();
-        Self::attach(HoldersRegion::File { _file: file, mmap, path }, base, max_holders, on_last)
+        Self::attach(HoldersRegion::File { _file: crate::region_file::MappedFile::kept(file), mmap, path }, base, max_holders, on_last)
     }
 
     /// Attach to a region that must already exist.
@@ -183,7 +182,7 @@ impl RingHolders {
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let base = mmap.as_ptr();
-        Self::attach(HoldersRegion::File { _file: file, mmap, path }, base, max_holders, on_last)
+        Self::attach(HoldersRegion::File { _file: crate::region_file::MappedFile::kept(file), mmap, path }, base, max_holders, on_last)
     }
 
     /// Create the region as shared memory named `name` in `namespace` if

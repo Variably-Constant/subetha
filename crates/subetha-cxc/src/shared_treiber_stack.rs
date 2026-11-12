@@ -156,7 +156,7 @@ pub(crate) fn mark_exhausted(free: &AtomicU64) {
 }
 
 pub struct SharedTreiberStack<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     next_offset: usize,
@@ -253,7 +253,7 @@ impl<T: Copy + 'static> SharedTreiberStack<T> {
         let next_offset = size_of::<StackHeader>();
         let slots_offset = next_offset + capacity * size_of::<AtomicU32>();
         Ok(Self {
-            _file: file, mmap, capacity, next_offset, slots_offset,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, next_offset, slots_offset,
             bump: crate::bump::Limit::new(capacity as u64),
             _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),

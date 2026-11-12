@@ -29,7 +29,6 @@
 //! one swap, so concurrent writers do not meet on the cursor or the list's
 //! top for every slot.
 
-use std::fs::File;
 use std::io;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -163,7 +162,7 @@ pub(crate) const fn body_offset(align: usize) -> usize {
 /// One chunk mapped in this process.
 struct ChunkMap {
     mmap: MmapMut,
-    _file: File,
+    _file: crate::region_file::MappedFile,
 }
 
 /// The slots a writer has reserved and not yet handed out: `[next, end)`
@@ -426,7 +425,7 @@ impl ChunkPool {
             ("chunk number", h.chunk, chunk as u64),
         ])
         .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
-        let ours = Box::into_raw(Box::new(ChunkMap { mmap, _file: file }));
+        let ours = Box::into_raw(Box::new(ChunkMap { mmap, _file: crate::region_file::MappedFile::kept(file) }));
         match self.maps[chunk].compare_exchange(null_mut(), ours, Ordering::AcqRel, Ordering::Acquire) {
             // SAFETY: just installed, dropped only by `Drop`.
             Ok(_) => Ok(self.publish_base(chunk, unsafe { (*ours).mmap.as_ptr() as *mut u8 })),
@@ -798,7 +797,7 @@ mod tests {
     /// out: the pool's header after an 8-byte magic padded to 64.
     struct Main {
         mmap: MmapMut,
-        _file: File,
+        _file: crate::region_file::MappedFile,
         path: PathBuf,
     }
 
@@ -839,7 +838,7 @@ mod tests {
             MAIN_MAGIC,
         )
         .expect("the main file is made or attached");
-        Main { mmap, _file: file, path: path.to_path_buf() }
+        Main { mmap, _file: crate::region_file::MappedFile::kept(file), path: path.to_path_buf() }
     }
 
     /// Writers each test pool serves, one run apiece.

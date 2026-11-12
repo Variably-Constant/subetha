@@ -37,9 +37,9 @@ programs.
 
 The task builds and tests `subetha-pwrs` as a crate in the workspace
 pass. Its Pester suites, which exercise the built module, run from its
-own build tool, so a release also runs them. With cargo-pwrs 0.8.0,
+own build tool, so a release also runs them. With cargo-pwrs 1.1.0,
 the version `subetha-pwrs` pins its framework at, installed
-(`cargo install cargo-pwrs --version 0.8.0 --locked`):
+(`cargo install cargo-pwrs --version 1.1.0 --locked`):
 
 ```sh
 cd crates/subetha-pwrs

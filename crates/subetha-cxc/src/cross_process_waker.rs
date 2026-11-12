@@ -146,7 +146,6 @@
 //! `FUTEX_WAIT_BITSET`, `FUTEX_REQUEUE`, or other ops the portable
 //! `atomic-wait` abstraction does not expose. Linux-only.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -312,7 +311,7 @@ unsafe impl Sync for CrossProcessWaker {}
 #[allow(dead_code)]
 enum WakerBacking {
     Anon(MmapMut),
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     Shm(crate::shm_file::ShmFile),
 }
 
@@ -392,7 +391,7 @@ impl CrossProcessWaker {
         let raw_ptr = mmap.as_mut_ptr();
         let hdr = unsafe { &*(raw_ptr as *const WakerHeader) };
         header_matches(hdr, capacity)?;
-        Ok(Self::with_backing(WakerBacking::File(file, mmap), raw_ptr, capacity))
+        Ok(Self::with_backing(WakerBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity))
     }
 
     /// Reinitialize the waker at `path`, discarding any parked waiters a live
@@ -404,7 +403,7 @@ impl CrossProcessWaker {
             init_waker_layout_raw(ptr, capacity)
         })?;
         let raw_ptr = mmap.as_mut_ptr();
-        Ok(Self::with_backing(WakerBacking::File(file, mmap), raw_ptr, capacity))
+        Ok(Self::with_backing(WakerBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity))
     }
 
     /// Open an existing file-backed waker. Validates magic +
@@ -420,7 +419,7 @@ impl CrossProcessWaker {
         let raw_ptr = mmap.as_mut_ptr();
         let hdr = unsafe { &*(raw_ptr as *const WakerHeader) };
         header_matches(hdr, expected_capacity)?;
-        Ok(Self::with_backing(WakerBacking::File(file, mmap), raw_ptr, expected_capacity))
+        Ok(Self::with_backing(WakerBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, expected_capacity))
     }
 
     /// Build a fresh waker on top of a named-shm region. Cross-

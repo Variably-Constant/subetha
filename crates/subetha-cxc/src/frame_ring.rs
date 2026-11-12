@@ -49,7 +49,6 @@
 //! descriptor always observes its region bytes.
 
 use std::cell::UnsafeCell;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -131,7 +130,7 @@ struct FrameCell(UnsafeCell<u8>);
 #[allow(dead_code)]
 enum FrameBacking {
     Anon(MmapMut),
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     Shm(crate::shm_file::ShmFile),
 }
 
@@ -233,7 +232,7 @@ impl FrameRing {
         Self::check_header(mmap.as_ptr(), capacity, slot_size, region_bytes)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self::from_parts(
-            FrameBacking::File(file, mmap), raw_ptr, capacity, slot_size, region_bytes,
+            FrameBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity, slot_size, region_bytes,
         ))
     }
 
@@ -252,7 +251,7 @@ impl FrameRing {
         )?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self::from_parts(
-            FrameBacking::File(file, mmap), raw_ptr, capacity, slot_size, region_bytes,
+            FrameBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity, slot_size, region_bytes,
         ))
     }
 
@@ -268,7 +267,7 @@ impl FrameRing {
         Self::check_header(mmap.as_ptr(), capacity, slot_size, region_bytes)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self::from_parts(
-            FrameBacking::File(file, mmap), raw_ptr, capacity, slot_size, region_bytes,
+            FrameBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity, slot_size, region_bytes,
         ))
     }
 

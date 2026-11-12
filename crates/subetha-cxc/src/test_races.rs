@@ -52,6 +52,7 @@ pub(crate) fn within_lost(mut holds: impl FnMut() -> bool) -> bool {
 
 thread_local! {
     static ARMED: RefCell<Option<Arc<Pause>>> = const { RefCell::new(None) };
+    static PASSING: Cell<usize> = const { Cell::new(0) };
     static REFUSE_CREATE: Cell<bool> = const { Cell::new(false) };
     static WAITER_HOLD: Cell<Option<Duration>> = const { Cell::new(None) };
 }
@@ -121,9 +122,16 @@ impl Pause {
 /// Runs `op` on a thread of its own, stopped at the first pause point it
 /// reaches, and hands back the stop and the thread.
 pub(crate) fn stopped<T: Send + 'static>(op: impl FnOnce() -> T + Send + 'static) -> (Arc<Pause>, JoinHandle<T>) {
+    stopped_after(0, op)
+}
+
+/// [`stopped`], but the thread goes on past the first `passed` pause points
+/// it reaches and stops at the one after them.
+pub(crate) fn stopped_after<T: Send + 'static>(passed: usize, op: impl FnOnce() -> T + Send + 'static) -> (Arc<Pause>, JoinHandle<T>) {
     let pause = Arc::new(Pause::default());
     let armed = Arc::clone(&pause);
     let handle = thread::spawn(move || {
+        PASSING.with(|count| count.set(passed));
         ARMED.with(|slot| *slot.borrow_mut() = Some(armed));
         op()
     });
@@ -132,8 +140,17 @@ pub(crate) fn stopped<T: Send + 'static>(op: impl FnOnce() -> T + Send + 'static
 }
 
 /// Stops the calling thread here, once, if a test armed it, until the test
-/// releases it; on any other thread it does nothing.
+/// releases it; on any other thread it does nothing. An armed thread still
+/// passing pause points goes on past this one.
 pub(crate) fn pause_point() {
+    let passing = PASSING.with(|count| {
+        let left = count.get();
+        count.set(left.saturating_sub(1));
+        left > 0
+    });
+    if passing {
+        return;
+    }
     let Some(pause) = ARMED.with(|slot| slot.borrow_mut().take()) else {
         return;
     };

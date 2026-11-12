@@ -197,7 +197,7 @@ fn long_enough(len: u64, wanted: usize) -> Result<(), ArcError> {
 
 /// A value in shared memory and the processes holding it.
 pub struct SharedArc<T: ShmValue> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     holders: HolderTable,
     slot: usize,
@@ -271,7 +271,7 @@ impl<T: ShmValue> SharedArc<T> {
             }
         };
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             holders,
             slot,
@@ -436,7 +436,7 @@ pub const fn arc_file_size_dyn(capacity: usize, value_bytes: usize) -> usize {
 /// [`SharedCell`](crate::shared_cell), or a lock - exactly as the
 /// `ShmValue` contract already requires of a mutable value.
 pub struct SharedArcDyn {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     holders: HolderTable,
     slot: usize,
@@ -512,7 +512,7 @@ impl SharedArcDyn {
                 holders.claim(HOLDER_PRESENT).ok_or(ArcError::HoldersExhausted)?
             }
         };
-        Ok(Self { _file: file, mmap, holders, slot, capacity, value_bytes, path, on_last })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), mmap, holders, slot, capacity, value_bytes, path, on_last })
     }
 
     /// Lay out the backing: value and sizes first, magic last, because

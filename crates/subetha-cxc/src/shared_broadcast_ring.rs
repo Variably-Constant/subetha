@@ -79,7 +79,6 @@
 //! producers should fan into a SharedRing first, then a single
 //! relay process re-emits into a SharedBroadcastRing.
 
-use std::fs::File;
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
@@ -241,7 +240,7 @@ enum BroadcastBacking {
     /// In-process anonymous mmap. No file, no shm-name.
     Anon(MmapMut),
     /// File-backed mmap. Cross-process via the OS page cache.
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named shared-memory mmap (ShmFs locale). Cross-process,
     /// RAM-resident, never touches the page cache.
     Shm(crate::shm_file::ShmFile),
@@ -309,7 +308,7 @@ impl SharedBroadcastRing {
         let hdr = unsafe { &*(raw_ptr as *const BroadcastHeader) };
         header_matches(hdr, capacity)?;
         Ok(Self {
-            _backing: BroadcastBacking::File(file, mmap),
+            _backing: BroadcastBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -328,7 +327,7 @@ impl SharedBroadcastRing {
         })?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: BroadcastBacking::File(file, mmap),
+            _backing: BroadcastBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -364,7 +363,7 @@ impl SharedBroadcastRing {
         let hdr = unsafe { &*(raw_ptr as *const BroadcastHeader) };
         header_matches(hdr, expected_capacity)?;
         Ok(Self {
-            _backing: BroadcastBacking::File(file, mmap),
+            _backing: BroadcastBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity: expected_capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),

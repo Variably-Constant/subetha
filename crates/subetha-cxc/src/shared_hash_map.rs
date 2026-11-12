@@ -311,7 +311,7 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 pub struct SharedHashMap<K: Copy + Eq + 'static, V: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     /// `capacity - 1`, valid only when `cap_is_pow2`.
@@ -511,7 +511,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
             W8Table::unused()
         };
         Ok(Self {
-            _file: file, mmap, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity,
             cap_mask: capacity.wrapping_sub(1),
             cap_is_pow2: capacity.is_power_of_two(),
             w8,

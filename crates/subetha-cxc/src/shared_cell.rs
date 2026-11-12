@@ -1079,7 +1079,7 @@ impl Drop for CellCore {
 pub struct SharedCell<T: Copy + 'static> {
     core: CellCore,
     ring_sidecar: Box<subetha_core::ObservationRing>,
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     _phantom: PhantomData<T>,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -1136,7 +1136,7 @@ impl<T: Copy + 'static> SharedCell<T> {
         let core = unsafe { CellCore::new(mmap.as_mut_ptr(), size_of::<T>()) };
         Ok(Self {
             core,
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),

@@ -106,7 +106,7 @@ pub fn blocked_bloom_file_size(n_blocks: usize) -> usize {
 }
 
 pub struct SharedBlockedBloomFilter {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     raw_ptr: *mut u8,
     n_blocks: u64,
@@ -218,7 +218,7 @@ impl SharedBlockedBloomFilter {
         .map_err(BlockedBloomError::LayoutMismatch)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _file: file, mmap, raw_ptr,
+            _file: crate::region_file::MappedFile::kept(file), mmap, raw_ptr,
             n_blocks: n_blocks as u64, n_hashes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),

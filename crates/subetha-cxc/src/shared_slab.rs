@@ -87,7 +87,6 @@
 //! writer that dies holding it is taken over; a reader never waits on a
 //! writer.
 
-use std::fs::File;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::path::Path;
@@ -220,7 +219,7 @@ impl std::error::Error for SlabError {
 }
 
 pub struct SharedSlab<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: Mapping,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -247,7 +246,7 @@ impl<T: Copy + 'static> SharedSlab<T> {
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, SlabError::LayoutMismatch))?;
         let this = Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap: Mapping::Writable(mmap),
             capacity,
             _phantom: PhantomData,
@@ -269,7 +268,7 @@ impl<T: Copy + 'static> SharedSlab<T> {
             |ptr| unsafe { Self::init_region(ptr, capacity, slab_slot_size::<T>()) },
         )?;
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap: Mapping::Writable(mmap),
             capacity,
             _phantom: PhantomData,
@@ -292,7 +291,7 @@ impl<T: Copy + 'static> SharedSlab<T> {
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let this = Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap: Mapping::Writable(mmap),
             capacity: expected_capacity,
             _phantom: PhantomData,
@@ -325,7 +324,7 @@ impl<T: Copy + 'static> SharedSlab<T> {
         }
         let mmap = unsafe { MmapOptions::new().len(total).map(&file)? };
         let this = Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap: Mapping::ReadOnly(mmap),
             capacity: expected_capacity,
             _phantom: PhantomData,

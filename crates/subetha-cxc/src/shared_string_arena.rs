@@ -226,7 +226,7 @@ impl StringRef {
 }
 
 pub struct SharedStringArena {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: Mapping,
     capacity_bytes: usize,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -275,7 +275,7 @@ impl SharedStringArena {
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, ArenaError::LayoutMismatch))?;
         let this = Self {
-            _file: file, mmap: Mapping::Writable(mmap), capacity_bytes,
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::Writable(mmap), capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         };
@@ -296,7 +296,7 @@ impl SharedStringArena {
             |ptr| unsafe { Self::init_region(ptr, capacity_bytes) },
         )?;
         Ok(Self {
-            _file: file, mmap: Mapping::Writable(mmap), capacity_bytes,
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::Writable(mmap), capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -364,7 +364,7 @@ impl SharedStringArena {
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let this = Self {
-            _file: file, mmap: Mapping::Writable(mmap),
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::Writable(mmap),
             capacity_bytes: expected_capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -394,7 +394,7 @@ impl SharedStringArena {
         }
         let mmap = unsafe { MmapOptions::new().len(total).map(&file)? };
         let this = Self {
-            _file: file, mmap: Mapping::ReadOnly(mmap),
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::ReadOnly(mmap),
             capacity_bytes: expected_capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),

@@ -5,14 +5,15 @@ weight: 40
 # Cells
 
 Cross-process variants of the in-memory cell shape. Each holds a
-fixed-size payload with no allocator coupling; updates are
-SeqLock-protected for lock-free reads.
+fixed-size payload with no allocator coupling; a reader never waits on
+a writer.
 
 ## `SharedCell`
 
-Single-slot mutable cell holding up to `PAYLOAD_BYTES = 52`
-of inline payload. The header carries a SeqLock version field so
-readers can detect torn writes and retry.
+Single-value mutable cell holding up to `PAYLOAD_BYTES = 56` bytes,
+which any number of processes write and read at once. A write fills a
+buffer that is not current and makes it current with one
+compare-and-swap of the head.
 
 ```rust,no_run
 pub fn create(path: impl AsRef<Path>) -> Result<Self, SharedCellError>;  // attaches if the path exists
@@ -20,27 +21,28 @@ pub fn open(path: impl AsRef<Path>) -> Result<Self, SharedCellError>;
 pub fn reset(path: impl AsRef<Path>) -> Result<Self, SharedCellError>;   // truncates and zeroes
 
 pub fn get(&self) -> T;
-pub fn set(&self, value: T);
-pub fn version(&self) -> u32;
+pub fn load(&self) -> (u64, T);
+pub fn set(&self, value: T) -> u64;
+pub fn compare_and_set(&self, seen: u64, value: T) -> Result<u64, u64>;
+pub fn version(&self) -> u64;
 ```
 
 `create` initializes a zeroed cell only when the path does not yet
-exist, and otherwise attaches with the current value and version in
+exist, and otherwise attaches with the current value and generation in
 place - racing creators all reach the same cell. A region built for
 a different payload type is a `LayoutMismatch`. `reset` truncates
 and reinitializes; on Windows it succeeds only once every process
 has unmapped the region.
 
 `T` is required to be `Copy + 'static` and to fit in `PAYLOAD_BYTES`.
-The SeqLock protocol on the read path is:
+The read path is:
 
 ```text
 loop:
-    v1 = version.load(Acquire)
-    if v1 & 1 != 0: continue       // writer in progress
-    payload = read_payload()
-    v2 = version.load(Acquire)
-    if v1 == v2: return payload    // consistent
+    h1 = head.load(Acquire)
+    payload = copy the buffer h1 names
+    h2 = head.load(Acquire)
+    if h1 == h2: return payload    // no publish landed during the copy
     // otherwise retry
 ```
 
@@ -93,7 +95,7 @@ Canonical doc:
 
 | Need | Primitive |
 |---|---|
-| Mutable shared state across processes, payload fits in 52 B | `SharedCell` |
+| Mutable shared state across processes, payload fits in 56 B | `SharedCell` |
 | One-shot init across processes | `SharedOnceCell` |
 
 ## See also

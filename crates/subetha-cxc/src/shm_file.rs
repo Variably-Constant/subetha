@@ -8,11 +8,10 @@
 //! - **Unix** (Linux, FreeBSD, macOS): `shm_open(2)` + `ftruncate(2)` +
 //!   memmap2 via `File::from_raw_fd`. On Linux and FreeBSD an object is
 //!   sized under a staging name and takes its public name whole, so no
-//!   opener ever sizes a region it finds. On Linux the descriptor closes
-//!   as soon as the region is mapped, since the mapping keeps the memory
-//!   and only `shm_unlink(2)` removes the name, so a mapped region holds
-//!   no descriptor; on FreeBSD and macOS the inner `File` closes it on
-//!   Drop. On Drop a handle that owns the region's name `shm_unlink(2)`s
+//!   opener ever sizes a region it finds. The descriptor closes as soon as
+//!   the region is mapped, since the mapping keeps the memory and only
+//!   `shm_unlink(2)` removes the name, so a mapped region holds no
+//!   descriptor. On Drop a handle that owns the region's name `shm_unlink(2)`s
 //!   it, so a later create with the same name starts fresh. A handle
 //!   owns the name when it made the region or was asked to create it;
 //!   a handle that opened a region another made leaves the name alone,
@@ -66,10 +65,6 @@ pub struct ShmFile {
     c_name: std::ffi::CString,
     #[cfg(unix)]
     mmap: MmapMut,
-    /// The object's descriptor, held while the mapping lives. Linux holds
-    /// none: there the descriptor closes once the region is mapped.
-    #[cfg(all(unix, not(target_os = "linux")))]
-    _file: File,
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(windows)]
@@ -673,16 +668,14 @@ impl ShmFile {
         // through here: prefault in one call instead of one soft
         // fault per 4 KiB on the first traffic pass.
         crate::mmf_warm::warm_mmap(&mut mmap);
-        // On Linux `file` is not kept and closes as this returns: the
-        // mapping keeps the region, and the name goes by shm_unlink alone.
+        // `file` is not kept and closes as this returns: the mapping keeps
+        // the region, and the name goes by shm_unlink alone.
         Ok(Self {
             name: safe_name.to_string(),
             len: size,
             owns_name,
             c_name,
             mmap,
-            #[cfg(not(target_os = "linux"))]
-            _file: file,
         })
     }
 
@@ -874,10 +867,9 @@ impl Drop for ShmFile {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            // Off Linux _file closes the descriptor on drop. The name's
-            // owner removes it so a later create starts fresh; a handle that
-            // opened a region another made leaves it for the processes
-            // still attached.
+            // The name's owner removes it so a later create starts fresh; a
+            // handle that opened a region another made leaves it for the
+            // processes still attached.
             if self.owns_name {
                 unsafe { libc::shm_unlink(self.c_name.as_ptr()) };
             }

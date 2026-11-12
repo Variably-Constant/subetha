@@ -38,7 +38,7 @@ pub struct ElementLayout {
 }
 
 pub struct RawTreiberStack {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     layout: ElementLayout,
@@ -151,7 +151,7 @@ impl RawTreiberStack {
         let next_offset = size_of::<StackHeader>();
         let slots_offset = next_offset + capacity * size_of::<AtomicU32>();
         Ok(Self {
-            _file: file, mmap, capacity, layout, next_offset, slots_offset,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, layout, next_offset, slots_offset,
             bump: crate::bump::Limit::new(capacity as u64),
         })
     }

@@ -33,6 +33,7 @@
 
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::{Mmap, MmapMut, MmapOptions};
 
@@ -110,7 +111,7 @@ pub struct ArrayHeader {
     pub len: u64,
     /// Non-zero once the writer has finished. A sealed array refuses
     /// every write, including from the handle that created it.
-    pub sealed: u64,
+    pub sealed: AtomicU64,
     _pad: [u8; 40],
 }
 
@@ -149,7 +150,7 @@ impl Mapping {
 }
 
 pub struct SharedArray {
-    _file: std::fs::File,
+    _file: crate::region_file::MappedFile,
     map: Mapping,
     stride: u32,
     len: u64,
@@ -200,10 +201,10 @@ impl SharedArray {
                 header.magic = ARRAY_MAGIC;
                 header.stride = stride;
                 header.len = len;
-                header.sealed = 0;
+                header.sealed.store(0, Ordering::Relaxed);
             }
         }
-        Ok(Self { _file: file, map: Mapping::Writable(map), stride, len })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), map: Mapping::Writable(map), stride, len })
     }
 
     /// Attach without write access.
@@ -246,7 +247,7 @@ impl SharedArray {
             )));
         }
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             map: Mapping::ReadOnly(map),
             stride: expected_stride,
             len: expected_len,
@@ -270,9 +271,10 @@ impl SharedArray {
         self.stride
     }
 
-    /// Whether the writer has finished with it.
+    /// Whether the writer has finished with it. Once this says so, every
+    /// element the writer wrote before sealing is visible here.
     pub fn is_sealed(&self) -> bool {
-        self.header().sealed != 0
+        self.header().sealed.load(Ordering::Acquire) != 0
     }
 
     pub fn is_writable(&self) -> bool {
@@ -346,15 +348,15 @@ impl SharedArray {
     /// Mark the array finished. Every later write is refused, through any
     /// handle, in any process.
     ///
-    /// Flushed before the flag is set, so a reader that sees the seal sees
-    /// the data behind it.
+    /// Flushed before the flag is set, and the flag is set with Release, so
+    /// a reader that sees the seal sees the data behind it.
     pub fn seal(&mut self) -> Result<(), ArrayError> {
         match &mut self.map {
             Mapping::Writable(m) => {
                 m.flush()?;
                 // SAFETY: the mapping covers the header.
-                let header = unsafe { &mut *(m.as_mut_ptr() as *mut ArrayHeader) };
-                header.sealed = 1;
+                let header = unsafe { &*(m.as_ptr() as *const ArrayHeader) };
+                header.sealed.store(1, Ordering::Release);
                 m.flush()?;
                 Ok(())
             }

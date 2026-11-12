@@ -277,13 +277,14 @@ Canonical docs:
 
 ### `SharedUmbraPointer`
 
-Cross-process variant of the Umbra inline-prefix pointer (16 B
-prefix inline, fallback to OffsetPtr beyond). The prefix
+Cross-process variant of the Umbra inline-prefix pointer: a 16-byte
+slot holding a 4-byte prefix beside an `OffsetPtr`. The prefix
 compare lets equality and prefix queries short-circuit without
 deref; the full value is reached via the offset pointer.
 
-Op kinds use the `umbra_pointer` module: `OP_PREFIX_EQ = 1`,
-`OP_RESOLVE = 2`.
+The pointer is plain data and records no op kinds of its own;
+`resolve` records the region's `OP_GET` on the `SharedRegion` it
+reads.
 
 Canonical doc:
 [Shared Umbra Pointer](specialized/shared-umbra-pointer/).

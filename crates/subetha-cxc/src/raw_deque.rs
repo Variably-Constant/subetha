@@ -15,7 +15,6 @@
 //! Every push copies the caller's bytes into the slot; a payload
 //! shorter than the slot is zero-filled past its end.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{fence, Ordering};
 
@@ -43,7 +42,7 @@ pub struct RawDeque {
     capacity: usize,
     slot_bytes: usize,
     layout: ElementLayout,
-    _file: File,
+    _file: crate::region_file::MappedFile,
 }
 
 // SAFETY: the mmap is Send and Sync, and the Chase-Lev protocol is the
@@ -96,7 +95,7 @@ impl RawDeque {
             (*header_ptr).layout_tag = layout.tag;
         }
         mmap.flush()?;
-        Ok(Self { mmap, capacity, slot_bytes, layout, _file: file })
+        Ok(Self { mmap, capacity, slot_bytes, layout, _file: crate::region_file::MappedFile::kept(file) })
     }
 
     /// Open an existing deque as a thief. A file shorter than its header
@@ -142,7 +141,7 @@ impl RawDeque {
             )));
         }
         let capacity = capacity as usize;
-        Ok(Self { mmap, capacity, slot_bytes: slot_bytes as usize, layout, _file: file })
+        Ok(Self { mmap, capacity, slot_bytes: slot_bytes as usize, layout, _file: crate::region_file::MappedFile::kept(file) })
     }
 
     fn header(&self) -> &DequeHeader {

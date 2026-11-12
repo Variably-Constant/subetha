@@ -135,7 +135,7 @@ where
 }
 
 pub struct SharedBTreeMap<K: Copy + Ord + Default + 'static, V: Copy + Default + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     raw_ptr: *mut u8,
     capacity: usize,
@@ -236,7 +236,7 @@ impl<K: Copy + Ord + Default + 'static, V: Copy + Default + 'static> SharedBTree
         .map_err(BTreeError::LayoutMismatch)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _file: file, mmap, raw_ptr, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, raw_ptr, capacity,
             bump: crate::bump::Limit::new(capacity.min(EXHAUSTED as usize) as u64),
             _phantom: std::marker::PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),

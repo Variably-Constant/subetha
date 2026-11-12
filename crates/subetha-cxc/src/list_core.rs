@@ -577,7 +577,7 @@ impl<'a> Nodes<'a> {
 /// its map, the list's shape and the handle's registry entry and mark. The
 /// last of them to let go frees the entry, then unmaps.
 struct Mapped {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     base: *mut u8,
     shape: Shape,
@@ -810,7 +810,7 @@ impl ListCore {
     fn from_parts(file: File, mut mmap: MmapMut, shape: Shape, sweep: bool) -> Self {
         let base = mmap.as_mut_ptr();
         let mut core = Self {
-            map: Arc::new(Mapped { _file: file, mmap, base, shape, entry: None, home_mark: MARK }),
+            map: Arc::new(Mapped { _file: crate::region_file::MappedFile::kept(file), mmap, base, shape, entry: None, home_mark: MARK }),
             base,
             shape,
             node_limit: crate::bump::Limit::new(shape.capacity as u64),

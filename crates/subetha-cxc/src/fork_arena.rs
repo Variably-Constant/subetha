@@ -31,7 +31,6 @@
 //! its count says, and frees every node and chunk whose owner record is gone.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -418,7 +417,7 @@ fn header_bytes(root_slots: usize) -> usize {
 /// One process's view of an arena.
 struct Arena {
     path: PathBuf,
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     records: ChunkPool,
     nodes: ChunkPool,
@@ -1090,7 +1089,7 @@ impl RawForkArena {
         Ok(Self {
             inner: Arc::new(Arena {
                 path: path.to_path_buf(),
-                _file: file,
+                _file: crate::region_file::MappedFile::kept(file),
                 mmap,
                 records,
                 nodes,

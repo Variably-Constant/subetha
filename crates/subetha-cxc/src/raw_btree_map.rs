@@ -78,7 +78,7 @@ pub fn raw_btree_file_size(capacity: usize, key_size: usize, value_size: usize) 
 }
 
 pub struct RawBTreeMap {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     key_size: usize,
@@ -222,7 +222,7 @@ impl RawBTreeMap {
         ])
         .map_err(BTreeError::LayoutMismatch)?;
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             key_size,

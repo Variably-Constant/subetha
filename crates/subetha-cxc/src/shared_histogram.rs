@@ -116,7 +116,7 @@ pub const fn histogram_file_size(n_boundaries: usize) -> usize {
 }
 
 pub struct SharedHistogram {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     n_boundaries: usize,
     boundaries_offset: usize,
@@ -216,7 +216,7 @@ impl SharedHistogram {
             )));
         }
         Ok(Self {
-            _file: file, mmap, n_boundaries,
+            _file: crate::region_file::MappedFile::kept(file), mmap, n_boundaries,
             boundaries_offset, counters_offset,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),

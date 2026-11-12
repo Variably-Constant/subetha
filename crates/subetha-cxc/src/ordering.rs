@@ -90,7 +90,6 @@
 //! It lives in the ring's own region, so every locale, Anon and ShmFs
 //! included, gets the same mechanism.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomOrd};
 
@@ -430,7 +429,7 @@ enum OrderingBacking {
     /// In-process anonymous page.
     Anon(MmapMut),
     /// File-backed (cross-process via page cache).
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named RAM-resident shared memory.
     Shm(crate::shm_file::ShmFile),
 }
@@ -517,7 +516,7 @@ impl OrderingRegion {
         unsafe { init_ordering_layout(mmap.as_mut_ptr(), max_producers, kind) };
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: OrderingBacking::File(file, mmap),
+            _backing: OrderingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr,
             max_producers,
             kind,
@@ -540,7 +539,7 @@ impl OrderingRegion {
         let kind = Self::adopted_kind(header)?;
         let raw_ptr = mmap.as_ptr() as *mut u8;
         Ok(Self {
-            _backing: OrderingBacking::File(file, mmap),
+            _backing: OrderingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr,
             max_producers,
             kind,

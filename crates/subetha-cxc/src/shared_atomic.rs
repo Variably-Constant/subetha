@@ -89,7 +89,7 @@ fn long_enough(file: &File) -> Result<(), SharedAtomicError> {
 macro_rules! shared_atomic_impl {
     ($name:ident, $atomic:ty, $native:ty, $width:expr) => {
         pub struct $name {
-            _file: File,
+            _file: crate::region_file::MappedFile,
             mmap: MmapMut,
             header_sidecar: subetha_core::HandshakeHeader,
             ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -160,7 +160,7 @@ macro_rules! shared_atomic_impl {
                 let hdr = unsafe { &*(mmap.as_ptr() as *const AtomicHeader) };
                 header_matches(hdr, $width)?;
                 Ok(Self {
-                    _file: file, mmap,
+                    _file: crate::region_file::MappedFile::kept(file), mmap,
                     header_sidecar: subetha_core::HandshakeHeader::new(),
                     ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
                 })
@@ -277,7 +277,7 @@ shared_atomic_impl!(SharedAtomicU32, AtomicU32, u32, 4);
 shared_atomic_impl!(SharedAtomicU64, AtomicU64, u64, 8);
 
 pub struct SharedAtomicBool {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -344,7 +344,7 @@ impl SharedAtomicBool {
         let hdr = unsafe { &*(mmap.as_ptr() as *const AtomicHeader) };
         header_matches(hdr, 1)?;
         Ok(Self {
-            _file: file, mmap,
+            _file: crate::region_file::MappedFile::kept(file), mmap,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

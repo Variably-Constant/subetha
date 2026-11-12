@@ -34,7 +34,7 @@ pub type RawLanedPage = (Vec<RawEntry>, Option<Vec<u8>>);
 
 pub struct RawLanedVersionedMap {
     lanes: Vec<RawVersionedBTreeMap>,
-    _claims_file: Option<std::fs::File>,
+    _claims_file: Option<crate::region_file::MappedFile>,
     _claims_mmap: MmapMut,
     claims: HolderTable,
     key_size: usize,
@@ -154,7 +154,7 @@ impl RawLanedVersionedMap {
         let claims = unsafe { HolderTable::from_ptr(base, lanes) };
         Ok(Self {
             lanes: lanes_vec,
-            _claims_file: file,
+            _claims_file: file.map(crate::region_file::MappedFile::kept),
             _claims_mmap: mmap,
             claims,
             key_size,

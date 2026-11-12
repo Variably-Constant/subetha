@@ -402,7 +402,7 @@ mod coarse {
 }
 
 pub struct SharedRateLimiter {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -479,7 +479,7 @@ impl SharedRateLimiter {
         ])
         .map_err(RateLimiterError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap,
+            _file: crate::region_file::MappedFile::kept(file), mmap,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })

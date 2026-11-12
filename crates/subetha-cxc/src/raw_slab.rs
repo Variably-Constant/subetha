@@ -52,7 +52,7 @@ pub fn raw_slab_file_size(capacity: usize, layout: &ElementLayout) -> usize {
 }
 
 pub struct RawSlab {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: Mapping,
     capacity: usize,
     layout: ElementLayout,
@@ -94,7 +94,7 @@ impl RawSlab {
 
     fn assemble(file: File, mmap: Mapping, capacity: usize, layout: ElementLayout) -> Self {
         Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             layout,

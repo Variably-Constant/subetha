@@ -24,7 +24,7 @@ use crate::shared_cell::{CellCore, CellHeader, SharedCellError, CELL_FILE_SIZE, 
 
 pub struct RawCell {
     core: CellCore,
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     value_size: usize,
 }
@@ -92,7 +92,7 @@ impl RawCell {
         // SAFETY: the mapping is a laid-out cell of CELL_FILE_SIZE bytes for
         // values of `value_size` bytes, held as long as the core.
         let core = unsafe { CellCore::new(mmap.as_mut_ptr(), value_size) };
-        Ok(Self { core, _file: file, mmap, value_size })
+        Ok(Self { core, _file: crate::region_file::MappedFile::kept(file), mmap, value_size })
     }
 
     /// Bytes the value takes.

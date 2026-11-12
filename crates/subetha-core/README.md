@@ -19,7 +19,7 @@ adaptive primitives library. Seven modules:
 | `handshake` | `HandshakeHeader` | per-instance generation + in-flight tracker |
 | `observation` | `Observation`, `ObservationRing`, `thread_id`, `any_observer_armed` | per-instance multi-producer ring of op observations |
 | `migration` | `Generation<'a>`, `MigrationGuard<'a>` | guards for the dual-stack protocol |
-| `marshal` | `Marshal`, `MarshalError` | the contract for a value that crosses an address-space boundary byte-identically |
+| `marshal` | `Marshal`, `MarshalError`, `encoded_prefix` | the contract for a value that crosses an address-space boundary byte-identically |
 | `axis_signature` | `Axis`, `AxisMask`, `Fusion` | the direction-signature catalog the deque dispatcher routes by |
 | `cpuid` | `cpuid()`, `Cpuid`, `has_waitpkg`, `has_movdir64b`, `core_kind_here` | what the processor reports through CPUID, read once per process |
 | `swap_cell` | `SwapCell`, `SwapCellOption` | an `Arc` swapped atomically and read without touching its reference count |
@@ -50,7 +50,8 @@ adaptive primitives library. Seven modules:
   address space. Implemented for the fixed-width integers, `f32`,
   `f64`, `bool`, `()`, arrays and pairs. `subetha-cxc`'s
   `SharedDeque<T>`, `Channel<T>` and `AdaptiveIpc<T>` bound their
-  payload on it.
+  payload on it. `marshal_prefix` writes only the first bytes of the
+  encoding, and `encoded_prefix` gives the first 4 as a `u32`.
 
 - **`AxisMask`**. A bitmask over the thirteen design-cube axes. A
   deque variant's signature `satisfies` a workload's required one

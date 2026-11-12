@@ -368,7 +368,7 @@ impl Drop for FetchClaim<'_> {
 }
 
 pub struct SharedOnceCell<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     _phantom: PhantomData<T>,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -420,7 +420,7 @@ impl<T: Copy + 'static> SharedOnceCell<T> {
         let header = unsafe { &*(mmap.as_ptr() as *const OnceHeader) };
         header_matches(header, size_of::<T>())?;
         Ok(Self {
-            _file: file, mmap, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -580,7 +580,7 @@ impl<T: Copy + 'static> SharedOnceCell<T> {
 /// producer. A claim whose process is gone is taken over by the next
 /// caller that asks for it.
 pub struct SharedOnceCellDyn {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     value_bytes: usize,
 }
@@ -625,7 +625,7 @@ impl SharedOnceCellDyn {
     fn from_region(file: File, mmap: MmapMut, value_bytes: usize) -> Result<Self, SharedOnceError> {
         let header = unsafe { &*(mmap.as_ptr() as *const OnceHeader) };
         header_matches(header, value_bytes)?;
-        Ok(Self { _file: file, mmap, value_bytes })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), mmap, value_bytes })
     }
 
     fn cell(&self) -> Cell {

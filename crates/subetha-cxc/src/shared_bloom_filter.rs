@@ -105,7 +105,7 @@ fn bits_path(base: &Path) -> PathBuf {
 }
 
 pub struct SharedBloomFilter {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     _mmap: MmapMut,
     bits: SharedBitVec,
     n_bits: u64,
@@ -243,7 +243,7 @@ impl SharedBloomFilter {
         n_hashes: u32,
     ) -> Self {
         Self {
-            _file: file, _mmap: mmap, bits,
+            _file: crate::region_file::MappedFile::kept(file), _mmap: mmap, bits,
             n_bits: n_bits as u64, n_hashes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
