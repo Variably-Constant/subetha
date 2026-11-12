@@ -1356,14 +1356,21 @@ impl SetTable {
     ///
     /// The round's writers may not have finished settling two published
     /// copies of one key when it was sealed, and `copy` is then called with
-    /// both. With `first_copies` the round is [settled](Self::settle) first
-    /// and `copy` is called only with the copy of each key a probe for it
-    /// meets first, so each key is handed over once. A move into a list,
-    /// which places keys without probing for them, asks for it.
+    /// both. With `first_copies` the round is [settled](Self::settle) first,
+    /// and when the copies it holds outnumber the keys it counted, `copy` is
+    /// called only with the copy of each key a probe for it meets first, so
+    /// each key is handed over once. A move into a list, which places keys
+    /// without probing for them, asks for it.
     pub(crate) fn close<E>(&self, round: u32, first_copies: bool, mut copy: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        if first_copies {
-            self.settle(round);
-        }
+        // A counted key's copy is the first of its key and stays, and a
+        // settled round takes no new copy, so as many copies as counted keys
+        // means one copy of each, and only a round with more needs the check.
+        let filter = if first_copies {
+            let published = self.settle(round);
+            self.len(round) != Some(published)
+        } else {
+            false
+        };
         let mut key = vec![0u8; self.shape.key_size];
         for slot in 0..self.reach(round) {
             loop {
@@ -1380,7 +1387,7 @@ impl SetTable {
                         if self.word(slot).load(Ordering::Relaxed) != w {
                             continue;
                         }
-                        if first_copies && self.find(round, table_hash(&key), Bytes(&key)) != Some(slot) {
+                        if filter && self.find(round, table_hash(&key), Bytes(&key)) != Some(slot) {
                             note!(self, PassSkipped, slot, round, crate::set_trace::key_word(&key), w, 0);
                             break;
                         }
@@ -1411,8 +1418,10 @@ impl SetTable {
     /// publish, a claim made after the seal fails its writer's check of the
     /// state word, and no stale copy is left to revive. The copies the round
     /// holds then only stand down, and the first copy of a key, which has no
-    /// earlier one to stand down for, stays.
-    fn settle(&self, round: u32) {
+    /// earlier one to stand down for, stays. Returns how many copies
+    /// published in `round` it passed.
+    fn settle(&self, round: u32) -> usize {
+        let mut published = 0;
         for slot in 0..self.reach(round) {
             loop {
                 let w = self.word(slot).load(Ordering::SeqCst);
@@ -1420,6 +1429,10 @@ impl SetTable {
                 let next = match w & STATE_MASK {
                     CLAIMED if r == round => slot_word(round, w & FP_MASK, SKIPPED),
                     FULL if r < round => (w & !STATE_MASK) | TOMB,
+                    FULL if r == round => {
+                        published += 1;
+                        break;
+                    }
                     _ => break,
                 };
                 if self.word(slot).compare_exchange(w, next, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
@@ -1433,6 +1446,7 @@ impl SetTable {
                 }
             }
         }
+        published
     }
 
     /// The pass a cleared round gets: every claim of `round` still open is
