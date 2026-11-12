@@ -8,8 +8,11 @@
 //! - **Unix** (Linux, FreeBSD, macOS): `shm_open(2)` + `ftruncate(2)` +
 //!   memmap2 via `File::from_raw_fd`. On Linux and FreeBSD an object is
 //!   sized under a staging name and takes its public name whole, so no
-//!   opener ever sizes a region it finds. On Drop the inner `File` closes
-//!   the fd, and a handle that owns the region's name `shm_unlink(2)`s
+//!   opener ever sizes a region it finds. On Linux the descriptor closes
+//!   as soon as the region is mapped, since the mapping keeps the memory
+//!   and only `shm_unlink(2)` removes the name, so a mapped region holds
+//!   no descriptor; on FreeBSD and macOS the inner `File` closes it on
+//!   Drop. On Drop a handle that owns the region's name `shm_unlink(2)`s
 //!   it, so a later create with the same name starts fresh. A handle
 //!   owns the name when it made the region or was asked to create it;
 //!   a handle that opened a region another made leaves the name alone,
@@ -63,7 +66,9 @@ pub struct ShmFile {
     c_name: std::ffi::CString,
     #[cfg(unix)]
     mmap: MmapMut,
-    #[cfg(unix)]
+    /// The object's descriptor, held while the mapping lives. Linux holds
+    /// none: there the descriptor closes once the region is mapped.
+    #[cfg(all(unix, not(target_os = "linux")))]
     _file: File,
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -668,12 +673,15 @@ impl ShmFile {
         // through here: prefault in one call instead of one soft
         // fault per 4 KiB on the first traffic pass.
         crate::mmf_warm::warm_mmap(&mut mmap);
+        // On Linux `file` is not kept and closes as this returns: the
+        // mapping keeps the region, and the name goes by shm_unlink alone.
         Ok(Self {
             name: safe_name.to_string(),
             len: size,
             owns_name,
             c_name,
             mmap,
+            #[cfg(not(target_os = "linux"))]
             _file: file,
         })
     }
@@ -866,9 +874,10 @@ impl Drop for ShmFile {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            // _file closes the fd on drop. The name's owner removes it so
-            // a later create starts fresh; a handle that opened a region
-            // another made leaves it for the processes still attached.
+            // Off Linux _file closes the descriptor on drop. The name's
+            // owner removes it so a later create starts fresh; a handle that
+            // opened a region another made leaves it for the processes
+            // still attached.
             if self.owns_name {
                 unsafe { libc::shm_unlink(self.c_name.as_ptr()) };
             }
@@ -1101,6 +1110,46 @@ mod tests {
     /// The platform name `n` resolves to in `ns`.
     fn platform_name(n: &str, ns: ShmNamespace) -> String {
         resolve(n, ns).expect("the name resolves").name
+    }
+
+    /// How many of this process's descriptors refer to the object the
+    /// logical name `n` names in /dev/shm, matched by the object's device
+    /// and inode, so another check's descriptors never count.
+    #[cfg(target_os = "linux")]
+    fn descriptors_on(n: &str) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        let object = std::fs::metadata(format!("/dev/shm{}", platform_name(n, ShmNamespace::Session)))
+            .expect("the object in /dev/shm");
+        let mut on = 0;
+        for entry in std::fs::read_dir("/proc/self/fd").expect("this process's descriptors") {
+            let entry = entry.expect("a descriptor");
+            match std::fs::metadata(entry.path()) {
+                Ok(held) => {
+                    if held.dev() == object.dev() && held.ino() == object.ino() {
+                        on += 1;
+                    }
+                }
+                // Closed since the listing, by another check's thread.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{}: {e}", entry.path().display()),
+            }
+        }
+        on
+    }
+
+    /// On Linux a mapped region holds no descriptor, whether this handle
+    /// made it or attached to it, and the mapping alone carries what one
+    /// handle writes to the other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mapped_region_holds_no_descriptor_on_linux() {
+        let name = unique_name("shm_no_descriptor");
+        let mut made = ShmFile::create_or_open_named(&name, 4096).expect("the create");
+        let mut attached = ShmFile::create_or_open_named(&name, 4096).expect("the attach");
+        assert!(made.owns_name() && !attached.owns_name(), "the second handle did not attach");
+        assert_eq!(descriptors_on(&name), 0, "descriptors held on the region");
+        made.as_mut_slice()[100] = 0x5a;
+        assert_eq!(attached.as_mut_slice()[100], 0x5a, "the attached mapping did not see the write");
     }
 
     /// The SID of an AppContainer profile created on the Windows host.
@@ -1389,7 +1438,6 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn an_attach_reserves_only_what_its_object_has_not_backed() {
-        use std::os::fd::AsRawFd;
         let stat = |fd: i32| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0, "fstat: {}", io::Error::last_os_error());
@@ -1400,7 +1448,11 @@ mod tests {
         let made = ShmFile::create_or_open_named(&name, size).expect("the create");
         let attached = ShmFile::create_or_open_named(&name, size).expect("the attach");
         assert!(made.owns_name() && !attached.owns_name(), "the second handle did not attach");
-        let backed = backed_bytes(&stat(attached._file.as_raw_fd()));
+        let public = std::ffi::CString::new(platform_name(&name, ShmNamespace::Session)).expect("a name without NUL");
+        let looked = unsafe { libc::shm_open(public.as_ptr(), libc::O_RDONLY, 0o600) };
+        assert!(looked >= 0, "shm_open: {}", io::Error::last_os_error());
+        let backed = backed_bytes(&stat(looked));
+        unsafe { libc::close(looked) };
         assert!(backed >= size as u64, "the creator's region shows {backed} of {size} bytes backed");
 
         let bare = std::ffi::CString::new(platform_name(&unique_name("shm_bare"), ShmNamespace::Session))

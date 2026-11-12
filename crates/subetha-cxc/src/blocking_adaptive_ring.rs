@@ -567,4 +567,82 @@ mod tests {
         blocking.try_send(0, b"ping").expect("send");
         assert!(notifier.wait(5000), "the push signaled the notifier");
     }
+
+    /// How many of this process's descriptors refer to the files in `dir`
+    /// whose names start with `start`, matched by device and inode, so
+    /// another check's descriptors never count.
+    #[cfg(target_os = "linux")]
+    fn descriptors_on(dir: &Path, start: &str) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        let mut objects = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("list the folder") {
+            let entry = entry.expect("an entry of the folder");
+            if entry.file_name().to_string_lossy().starts_with(start) {
+                let found = entry.metadata().expect("the entry's metadata");
+                objects.push((found.dev(), found.ino()));
+            }
+        }
+        assert!(!objects.is_empty(), "nothing in {} starts with {start}", dir.display());
+        let mut on = 0;
+        for entry in std::fs::read_dir("/proc/self/fd").expect("this process's descriptors") {
+            let entry = entry.expect("a descriptor");
+            match std::fs::metadata(entry.path()) {
+                Ok(held) => {
+                    if objects.contains(&(held.dev(), held.ino())) {
+                        on += 1;
+                    }
+                }
+                // Closed since the listing, by another check's thread.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{}: {e}", entry.path().display()),
+            }
+        }
+        on
+    }
+
+    /// On Linux a ring in named shared memory, laid out and used as LGindows
+    /// lays out and uses its rings (64 KiB blocks, holders that unlink with
+    /// the last, a consumer and a producer registered), holds no descriptor
+    /// on any of its regions, on the side that made it and on the side that
+    /// opened it by name, while a frame crosses through its payload region;
+    /// only a notifier's FIFO keeps descriptors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_rings_regions_hold_no_descriptor_on_linux() {
+        let name = format!(
+            "blocking_adaptive_descriptors_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the wall clock is after the epoch")
+                .as_nanos()
+        );
+        let suffixes = ["_cwaker", "_pwaker", "_notify"];
+        let made = AdaptiveRing::create_shmfs(&name, 1, 1, 16)
+            .expect("make the ring")
+            .with_frames(64 << 10, 16)
+            .with_last_holder(2, crate::ring_holders::LastHolder::Unlink, &suffixes)
+            .expect("hold the ring");
+        let made = BlockingAdaptiveRing::beside_shm(Arc::new(made), &name, ShmNamespace::Session, true, None, MAX_WAITERS_DEFAULT)
+            .expect("its wakers");
+        let consumer = made.ring().register_consumer().expect("a consumer");
+        let opened = AdaptiveRing::open_shmfs(&name, 1, 1, 16)
+            .expect("open the ring by name")
+            .with_last_holder(2, crate::ring_holders::LastHolder::Unlink, &suffixes)
+            .expect("hold the ring");
+        let opened = BlockingAdaptiveRing::beside_shm(Arc::new(opened), &name, ShmNamespace::Session, false, None, MAX_WAITERS_DEFAULT)
+            .expect("its wakers");
+        let producer = opened.ring().register_producer().expect("a producer");
+        let notifier = made.notifiers().attach().expect("attach a notifier");
+        // Past the inline budget, so the frame crosses through the payload region.
+        let payload = vec![7u8; 1000];
+        opened.send_frame_as(producer, &payload, LayoutHint::Auto).expect("a frame through the opened handle");
+        assert!(notifier.wait(5000), "the frame signaled the notifier");
+        let mut out = Vec::new();
+        made.recv_frame(consumer, &mut out).expect("the frame through the made handle");
+        assert_eq!(out, payload);
+        let start = format!("subetha_{name}");
+        assert_eq!(descriptors_on(Path::new("/dev/shm"), &start), 0, "descriptors held on the ring's regions");
+        assert!(descriptors_on(&std::env::temp_dir(), &start) >= 1, "the notifier's FIFO keeps its descriptor");
+    }
 }
