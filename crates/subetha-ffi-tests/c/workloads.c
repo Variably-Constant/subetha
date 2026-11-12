@@ -2639,7 +2639,9 @@ int subetha_workload_mvcc_create(const char *base, uint32_t mode)
 
 /* `rounds` rounds over this writer's `keys` keys, each change a statement
  * of its own. items are writes, refusals removals, retries the versions
- * the writer's sweeps dropped, total_ns the statements' times summed. */
+ * the writer's sweeps dropped, total_ns the statements' times summed. A
+ * statement that meets a conflict takes back what it wrote and runs again,
+ * as the index's contract asks; how many did goes to stderr. */
 int subetha_workload_mvcc_writer(const char *base, uint32_t mode, uint32_t writer, uint32_t keys, uint32_t rounds,
                                  subetha_workload_stats *out)
 {
@@ -2653,6 +2655,7 @@ int subetha_workload_mvcc_writer(const char *base, uint32_t mode, uint32_t write
     }
     uint64_t first = (uint64_t)writer * keys;
     uint64_t changes = 0;
+    uint64_t reruns = 0;
     uint64_t start = now_ns();
     for (uint32_t round = 0; round < rounds && problems == 0; round++) {
         for (uint32_t i = 0; i < keys && problems == 0; i++) {
@@ -2664,42 +2667,55 @@ int subetha_workload_mvcc_writer(const char *base, uint32_t mode, uint32_t write
             int removing = round % 2 == 1 && i % MVCC_REMOVE_EVERY == 0;
             mvcc_value(value, k, round, writer);
             uint64_t t0 = now_ns();
-            uint64_t ticket = 0, pin = 0, conflict = 0;
-            if ((rc = subetha_epochs_begin(epochs, &ticket)) != SUBETHA_OK) {
-                wl_detail("mvcc writer", "begin a statement", rc);
-                problems++;
-                break;
-            }
-            if ((rc = subetha_epochs_pin(epochs, &pin)) == SUBETHA_OK) {
-                rc = removing ? subetha_versioned_index_delete(index, epochs, ticket, pin, key, sizeof key, &conflict)
-                              : subetha_versioned_index_write(index, epochs, ticket, pin, key, sizeof key, value,
-                                                              sizeof value, &conflict);
-                if (rc == SUBETHA_E_WRITE_CONFLICT) {
-                    fprintf(stderr, "  mvcc writer %u: key %llu met a version of epoch %llu from another writer\n",
-                            (unsigned)writer, (unsigned long long)k, (unsigned long long)conflict);
+            int conflicted;
+            do {
+                conflicted = 0;
+                uint64_t ticket = 0, pin = 0, conflict = 0;
+                if ((rc = subetha_epochs_begin(epochs, &ticket)) != SUBETHA_OK) {
+                    wl_detail("mvcc writer", "begin a statement", rc);
                     problems++;
-                    uint64_t epoch = 0, voided = 0;
-                    if (subetha_ticket_epoch(epochs, ticket, &epoch) != SUBETHA_OK ||
-                        subetha_versioned_index_void_epoch(index, epoch, &voided) != SUBETHA_OK) {
-                        fprintf(stderr, "  mvcc writer %u: the refused statement was not taken back\n", (unsigned)writer);
+                    break;
+                }
+                if ((rc = subetha_epochs_pin(epochs, &pin)) == SUBETHA_OK) {
+                    rc = removing ? subetha_versioned_index_delete(index, epochs, ticket, pin, key, sizeof key, &conflict)
+                                  : subetha_versioned_index_write(index, epochs, ticket, pin, key, sizeof key, value,
+                                                                  sizeof value, &conflict);
+                    if (rc == SUBETHA_E_WRITE_CONFLICT) {
+                        /* The key holds a version born after the pin. A pin
+                         * stays below every ticket still open, so while
+                         * another writer holds one, this writer's own earlier
+                         * statement reads as newer than the pin. The statement
+                         * takes back what it wrote, steps aside, and runs again. */
+                        conflicted = 1;
+                        reruns++;
+                        uint64_t epoch = 0, voided = 0;
+                        if (subetha_ticket_epoch(epochs, ticket, &epoch) != SUBETHA_OK ||
+                            subetha_versioned_index_void_epoch(index, epoch, &voided) != SUBETHA_OK) {
+                            fprintf(stderr, "  mvcc writer %u: the refused statement on key %llu was not taken back\n",
+                                    (unsigned)writer, (unsigned long long)k);
+                            problems++;
+                        }
+                    } else if (rc != SUBETHA_OK) {
+                        wl_detail("mvcc writer", removing ? "remove a key" : "write a key", rc);
+                        problems++;
                     }
-                } else if (rc != SUBETHA_OK) {
-                    wl_detail("mvcc writer", removing ? "remove a key" : "write a key", rc);
+                    if (subetha_pin_release(epochs, pin) != SUBETHA_OK) {
+                        fprintf(stderr, "  mvcc writer %u: the statement's pin did not go back\n", (unsigned)writer);
+                        problems++;
+                    }
+                } else {
+                    wl_detail("mvcc writer", "pin", rc);
                     problems++;
                 }
-                if (subetha_pin_release(epochs, pin) != SUBETHA_OK) {
-                    fprintf(stderr, "  mvcc writer %u: the statement's pin did not go back\n", (unsigned)writer);
+                /* Published whatever happened, so the ticket's slot goes back. */
+                if (subetha_ticket_publish(epochs, ticket) != SUBETHA_OK) {
+                    fprintf(stderr, "  mvcc writer %u: the statement did not publish\n", (unsigned)writer);
                     problems++;
                 }
-            } else {
-                wl_detail("mvcc writer", "pin", rc);
-                problems++;
-            }
-            /* Published whatever happened, so the ticket's slot goes back. */
-            if (subetha_ticket_publish(epochs, ticket) != SUBETHA_OK) {
-                fprintf(stderr, "  mvcc writer %u: the statement did not publish\n", (unsigned)writer);
-                problems++;
-            }
+                if (conflicted && problems == 0) {
+                    sleep_us(100);
+                }
+            } while (conflicted && problems == 0);
             if (problems != 0) {
                 break;
             }
@@ -2722,6 +2738,10 @@ int subetha_workload_mvcc_writer(const char *base, uint32_t mode, uint32_t write
         }
     }
     out->elapsed_ns = now_ns() - start;
+    if (reruns != 0) {
+        fprintf(stderr, "  mvcc writer %u: %llu statements ran again after a conflict\n", (unsigned)writer,
+                (unsigned long long)reruns);
+    }
     if (subetha_handle_destroy(index) != SUBETHA_OK || subetha_handle_destroy(epochs) != SUBETHA_OK) {
         problems++;
     }
