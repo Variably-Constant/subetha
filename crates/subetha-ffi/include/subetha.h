@@ -350,11 +350,6 @@
 #define SUBETHA_E_RING_NOT_STAMPED 104
 
 /**
- * Another consumer holds the drainer lease; back off and retry.
- */
-#define SUBETHA_E_RING_NOT_DRAINER 105
-
-/**
  * A morph was asked for while the previous shape still holds a backlog.
  */
 #define SUBETHA_E_RING_STALE_BACKLOG 106
@@ -1569,7 +1564,7 @@
 
 /**
  * Ordering mode: a k-way merge by stamp over the ring heads, global FIFO
- * within the stamp source's skew window, under a single drainer.
+ * within the stamp source's skew window; any consumer may pop.
  */
 #define SUBETHA_ORDERING_MERGE_BY_STAMP 1
 
@@ -14039,8 +14034,7 @@ int32_t subetha_ring_pop_wait(subetha_handle handle,
  * Pop on a stamped ring, also yielding the item's stamp into `out_stamp`,
  * so a consumer can check the order it paid for instead of trusting it.
  * Otherwise `subetha_ring_try_pop`. `SUBETHA_E_RING_NOT_STAMPED` on a ring
- * built without stamps; under a merge mode `SUBETHA_E_RING_NOT_DRAINER`
- * while another consumer holds the drainer lease.
+ * built without stamps.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` and `out_stamp` are
