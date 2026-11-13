@@ -57,8 +57,7 @@ pub const SUBETHA_E_RING_LAYOUT_MISMATCH: i32 = 102;
 pub const SUBETHA_E_RING_PAYLOAD_TOO_LARGE: i32 = 103;
 /// The operation needs ordering stamps the ring was not built with.
 pub const SUBETHA_E_RING_NOT_STAMPED: i32 = 104;
-/// Another consumer holds the drainer lease; back off and retry.
-pub const SUBETHA_E_RING_NOT_DRAINER: i32 = 105;
+// 105 is retired: no call returns it, and no other code takes its number.
 /// A morph was asked for while the previous shape still holds a backlog.
 pub const SUBETHA_E_RING_STALE_BACKLOG: i32 = 106;
 /// The OS refused an open, map, or remove; the detail carries the
@@ -173,7 +172,6 @@ fn code_name(code: i32) -> &'static CStr {
         SUBETHA_E_RING_LAYOUT_MISMATCH => c"a backing exists with a different layout",
         SUBETHA_E_RING_PAYLOAD_TOO_LARGE => c"the payload exceeds one slot",
         SUBETHA_E_RING_NOT_STAMPED => c"the ring carries no ordering stamps",
-        SUBETHA_E_RING_NOT_DRAINER => c"another consumer holds the drainer lease",
         SUBETHA_E_RING_STALE_BACKLOG => c"the previous shape still holds a backlog",
         SUBETHA_E_RING_IO => c"the OS refused an open, map or remove",
         SUBETHA_E_RING_TOO_MANY_PRODUCERS => c"producer registration refused",
@@ -354,7 +352,6 @@ pub(crate) fn ring_code(e: subetha_cxc::shared_ring::RingError) -> i32 {
         RingError::PayloadTooLarge => SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
         RingError::NotStamped => SUBETHA_E_RING_NOT_STAMPED,
         RingError::InvalidArgument(what) => fail(SUBETHA_E_INVALID_ARGUMENT, what),
-        RingError::NotDrainer => SUBETHA_E_RING_NOT_DRAINER,
         RingError::StaleBacklog => SUBETHA_E_RING_STALE_BACKLOG,
         RingError::NotAFrame => SUBETHA_E_NOT_A_FRAME,
         RingError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
@@ -894,7 +891,6 @@ mod tests {
             SUBETHA_E_RING_LAYOUT_MISMATCH,
             SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
             SUBETHA_E_RING_NOT_STAMPED,
-            SUBETHA_E_RING_NOT_DRAINER,
             SUBETHA_E_RING_STALE_BACKLOG,
             SUBETHA_E_RING_IO,
             SUBETHA_E_RING_TOO_MANY_PRODUCERS,

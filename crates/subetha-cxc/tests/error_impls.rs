@@ -105,7 +105,7 @@ fn every_error_type_formats() {
     });
     message(cxc::shared_region::RegionError::InvalidPtr);
     message(cxc::shared_reservoir_sampler::ReservoirError::PayloadTooLarge);
-    message(cxc::shared_ring::RingError::NotDrainer);
+    message(cxc::shared_ring::RingError::NotAFrame);
     message(cxc::shared_slab::SlabError::ReadOnly);
     message(cxc::shared_string_arena::ArenaError::InvalidUtf8);
     message(cxc::shared_time_point::TileError::Full);

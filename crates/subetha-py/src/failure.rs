@@ -253,9 +253,7 @@ impl Classify for RingError {
             Self::PayloadTooLarge | Self::InvalidArgument(_) => Class::Argument,
             Self::LayoutMismatch(_) | Self::UnknownStampKind(_) => Class::Layout,
             Self::NotStamped | Self::Stamped => Class::Unsupported,
-            Self::Full | Self::Empty | Self::NotDrainer | Self::StaleBacklog | Self::IoError(_) => {
-                Class::State
-            }
+            Self::Full | Self::Empty | Self::StaleBacklog | Self::IoError(_) => Class::State,
             Self::NotAFrame => Class::NotAFrame,
         }
     }

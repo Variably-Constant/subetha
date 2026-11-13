@@ -15,13 +15,13 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -45,6 +45,138 @@ use crate::waker_slot::WakerSlot;
 /// Tag values for the `AtomicU32` active-backing flag.
 const TAG_RING: u32 = 0;
 const TAG_DEQUE: u32 = 1;
+
+/// No id: the thread has not sent, or not received, through the handle.
+const NO_ID: usize = usize::MAX;
+
+/// Numbers the handles this process makes, from 1, so a thread's ids name
+/// the handle they were registered through and no later handle shares the
+/// number.
+static HANDLES: AtomicU64 = AtomicU64::new(1);
+
+/// One thread's producer and consumer ids on one handle's ring, given
+/// back by whichever of the thread's exit and the handle's drop comes
+/// first.
+struct ThreadIds {
+    /// The number of the handle they were registered through.
+    handle: u64,
+    /// The holder word of the process whose thread registered them: a
+    /// forked child's copy is not the child's to use or give back.
+    holder: u64,
+    producer: AtomicUsize,
+    consumer: AtomicUsize,
+    /// Set by whichever of the thread's exit and the handle's drop gives
+    /// the ids back.
+    given: AtomicBool,
+    /// The handle's ring, for the thread's exit to give the ids back to.
+    ring: Weak<AdaptiveRing>,
+}
+
+impl ThreadIds {
+    /// Give the ids back to `ring`, the ring they were registered on.
+    fn give_back(&self, ring: &AdaptiveRing) {
+        let producer = self.producer.swap(NO_ID, Ordering::AcqRel);
+        if producer != NO_ID {
+            ring.unregister_producer(producer);
+        }
+        let consumer = self.consumer.swap(NO_ID, Ordering::AcqRel);
+        if consumer != NO_ID {
+            ring.unregister_consumer(consumer);
+        }
+    }
+}
+
+/// The ids threads hold through one handle, for its drop to give back: a
+/// stack each new entry is pushed onto by a swap.
+struct IdsList(AtomicPtr<IdsLink>);
+
+struct IdsLink {
+    ids: Arc<ThreadIds>,
+    below: *mut IdsLink,
+}
+
+impl IdsList {
+    const fn new() -> Self {
+        Self(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    fn push(&self, ids: Arc<ThreadIds>) {
+        let link = Box::into_raw(Box::new(IdsLink { ids, below: std::ptr::null_mut() }));
+        let mut top = self.0.load(Ordering::Acquire);
+        loop {
+            // SAFETY: the link is this call's own until the swap publishes it.
+            unsafe { (*link).below = top };
+            match self.0.compare_exchange_weak(top, link, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => top = now,
+            }
+        }
+    }
+
+    /// Every entry on the stack, which is left empty.
+    fn take_all(&self) -> Vec<Arc<ThreadIds>> {
+        let mut top = self.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let mut all = Vec::new();
+        while !top.is_null() {
+            // SAFETY: each link was boxed by `push`, and the swap above handed
+            // the stack to this call alone.
+            let link = unsafe { Box::from_raw(top) };
+            top = link.below;
+            all.push(link.ids);
+        }
+        all
+    }
+}
+
+impl Drop for IdsList {
+    fn drop(&mut self) {
+        drop(self.take_all());
+    }
+}
+
+thread_local! {
+    /// The handle this thread last sent or received through, beside its
+    /// producer and consumer ids on that handle's ring, `NO_ID` for none.
+    static THIS_IPC: Cell<(u64, usize, usize)> = const { Cell::new((0, NO_ID, NO_ID)) };
+    /// The ids this thread holds, one entry for each handle it sent or
+    /// received through. Their drop, at the thread's exit, gives each back.
+    static IPC_IDS: RefCell<IdsTable> = const { RefCell::new(IdsTable(Vec::new())) };
+}
+
+/// One thread's ids, an entry per handle.
+struct IdsTable(Vec<Arc<ThreadIds>>);
+
+impl Drop for IdsTable {
+    fn drop(&mut self) {
+        THIS_IPC.set((0, NO_ID, NO_ID));
+        let me = crate::process_identity::current();
+        for ids in self.0.drain(..) {
+            if ids.holder != me {
+                continue;
+            }
+            // The ring before the claim: a handle that drops meanwhile,
+            // finding the ids given, leaves the ring to this give-back.
+            let Some(ring) = ids.ring.upgrade() else { continue };
+            if !ids.given.swap(true, Ordering::AcqRel) {
+                ids.give_back(&ring);
+            }
+        }
+    }
+}
+
+/// Forget the handle this thread last used: the fork handler's call in a
+/// forked child, whose ids are its parent's.
+#[cfg(unix)]
+pub(crate) fn forget_this_ipc() {
+    THIS_IPC.set((0, NO_ID, NO_ID));
+}
+
+/// Which side of the ring an id is for.
+#[derive(Clone, Copy)]
+enum Side {
+    Producer,
+    Consumer,
+}
 
 /// Profile counters tracked at every send. `AdaptiveIpc::maybe_promote`
 /// inspects these and decides whether to migrate.
@@ -119,7 +251,7 @@ pub struct AdaptiveIpc<T: Marshal + Copy + 'static> {
     /// driven by its own sidecar based on observed peer counts.
     /// Default-on; callers wanting Vyukov-only behavior can reach
     /// through `ring_handle()` and `morph_to(RingShape::Vyukov)`.
-    ring: AdaptiveRing,
+    ring: Arc<AdaptiveRing>,
     /// Pre-allocated `SharedDeque<PassSlot>` backing (used when tag
     /// = TAG_DEQUE). The `PassSlot` newtype carries the payload
     /// bytes in a position-independent layout.
@@ -183,6 +315,11 @@ pub struct AdaptiveIpc<T: Marshal + Copy + 'static> {
     /// a pure-sync endpoint pays nothing for the async machinery.
     has_recv_waiter: AtomicBool,
     has_send_waiter: AtomicBool,
+    /// This handle's number among the process's handles, from 1.
+    handle_id: u64,
+    /// The ids threads hold through this handle, for its drop to give
+    /// back.
+    thread_ids: IdsList,
     _phantom: PhantomData<T>,
 }
 
@@ -218,29 +355,16 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
             SharedAtomicU64::create(&pingen_path, 0)
                 .map_err(|e| ApiError::Io(std::io::Error::other(format!("pingen: {e:?}"))))?,
         );
-        // Sizing hint only (the ring grows past it on demand):
-        // pre-allocate one backing per expected consumer so
-        // AdaptiveIpc's single-producer flow plus any callers that
-        // register additional producers through
-        // `ring_handle().register_producer()` start with warm
-        // backings instead of growing on first registration.
+        // Sizing hint only (the ring grows past it on demand): one
+        // backing per expected consumer, so the threads that send through
+        // the handle start on warm backings. No id is registered here:
+        // each thread registers its own on its first send or receive.
         let max_producers = n_consumers.max(1);
         let ring_prefix = ring_path_prefix_for(&base_path);
-        let ring = AdaptiveRing::create(
-            &ring_prefix,
-            max_producers,
-            n_consumers.max(1),
-            capacity,
-        )
-        .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring: {e:?}"))))?;
-        // Register one producer + n_consumers consumers so the
-        // shape-axis sidecar sees the right initial peer counts.
-        ring.register_producer()
-            .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring register_producer: {e:?}"))))?;
-        for _ in 0..n_consumers.max(1) {
-            ring.register_consumer()
-                .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring register_consumer: {e:?}"))))?;
-        }
+        let ring = Arc::new(
+            AdaptiveRing::create(&ring_prefix, max_producers, n_consumers.max(1), capacity)
+                .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring: {e:?}"))))?,
+        );
         let deque = SharedDeque::<PassSlot>::create(&deque_path, capacity)?;
         // KHL batched fast path, allocated only when the payload fits
         // KHL's 16-byte LineItem slot. Item capacity = capacity * 3.
@@ -302,6 +426,8 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
             consumed: AtomicU64::new(0),
             has_recv_waiter: AtomicBool::new(false),
             has_send_waiter: AtomicBool::new(false),
+            handle_id: HANDLES.fetch_add(1, Ordering::Relaxed),
+            thread_ids: IdsList::new(),
             _phantom: PhantomData,
         })
     }
@@ -344,21 +470,12 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         );
         let max_producers = n_consumers.max(1);
         let ring_prefix = ring_path_prefix_for(&base_path);
-        let ring = AdaptiveRing::create(
-            &ring_prefix,
-            max_producers,
-            n_consumers.max(1),
-            capacity,
-        )
-        .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring: {e:?}"))))?
-        .with_ordering_stamps()
-        .map_err(|e| ApiError::Io(std::io::Error::other(format!("ordering: {e:?}"))))?;
-        ring.register_producer()
-            .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring register_producer: {e:?}"))))?;
-        for _ in 0..n_consumers.max(1) {
-            ring.register_consumer()
-                .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring register_consumer: {e:?}"))))?;
-        }
+        let ring = Arc::new(
+            AdaptiveRing::create(&ring_prefix, max_producers, n_consumers.max(1), capacity)
+                .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring: {e:?}"))))?
+                .with_ordering_stamps()
+                .map_err(|e| ApiError::Io(std::io::Error::other(format!("ordering: {e:?}"))))?,
+        );
         let deque = SharedDeque::<PassSlot>::create(&deque_path, capacity)?;
         // KHL batched fast path, allocated only when the payload fits
         // KHL's 16-byte LineItem slot. Item capacity = capacity * 3.
@@ -420,6 +537,8 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
             consumed: AtomicU64::new(0),
             has_recv_waiter: AtomicBool::new(false),
             has_send_waiter: AtomicBool::new(false),
+            handle_id: HANDLES.fetch_add(1, Ordering::Relaxed),
+            thread_ids: IdsList::new(),
             _phantom: PhantomData,
         };
         ipc.set_ordering(ordering)?;
@@ -510,22 +629,9 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
             let val: u64 = unsafe { *(item as *const T as *const u64) };
             return self.send_u64(val);
         }
-        let tag = self.control.load(Ordering::Acquire);
         let mut buf = [0u8; PAYLOAD_BYTES];
         item.marshal(&mut buf[..T::PAYLOAD_BYTES]);
-        match tag {
-            TAG_RING => {
-                self.ring.try_send(0, &buf[..T::PAYLOAD_BYTES])
-                    .map_err(map_ring_err)?;
-            }
-            TAG_DEQUE => {
-                let mut slot = PassSlot([0u8; PAYLOAD_BYTES]);
-                slot.0[..T::PAYLOAD_BYTES]
-                    .copy_from_slice(&buf[..T::PAYLOAD_BYTES]);
-                self.deque.push(&slot)?;
-            }
-            _ => return Err(ApiError::Transport(TransportError::Other)),
-        }
+        self.push_payload(&buf[..T::PAYLOAD_BYTES])?;
         self.total_sends_atom.fetch_add(1, Ordering::Relaxed);
         self.signal_consumer();
         Ok(())
@@ -545,20 +651,7 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
     /// directly.
     #[inline]
     pub fn send_u64(&self, item: u64) -> Result<(), ApiError> {
-        let tag = self.control.load(Ordering::Acquire);
-        let buf = item.to_le_bytes();
-        match tag {
-            TAG_RING => {
-                self.ring.try_send(0, &buf)
-                    .map_err(map_ring_err)?;
-            }
-            TAG_DEQUE => {
-                let mut slot = PassSlot([0u8; PAYLOAD_BYTES]);
-                slot.0[..8].copy_from_slice(&buf);
-                self.deque.push(&slot)?;
-            }
-            _ => return Err(ApiError::Transport(TransportError::Other)),
-        }
+        self.push_payload(&item.to_le_bytes())?;
         self.total_sends_atom.fetch_add(1, Ordering::Relaxed);
         self.signal_consumer();
         Ok(())
@@ -583,10 +676,12 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         }
         // KHL batched fast path. A batch of >= 2 items whose payload fits
         // KHL's 16-byte LineItem (`khl` is `Some` only then) routes to KHL,
-        // which publishes 3 items per Release-store. Items land in the
-        // khl side-backing, drained by `recv` alongside ring + deque.
+        // which publishes 3 items per Release-store, while this thread is
+        // the ring's one producer, since KHL takes one sender. Items land
+        // in the khl side-backing, drained by `recv` alongside ring + deque.
         if items.len() >= 2
             && let Some(khl) = self.khl.as_ref()
+            && self.sole_sender()?
         {
             self.publish_batch_khl(khl, items);
             self.record_batch_profile(items.len() as u64);
@@ -629,6 +724,7 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         }
         let landed = if items.len() >= 2
             && let Some(khl) = self.khl.as_ref()
+            && self.sole_sender()?
         {
             self.try_publish_batch_khl(khl, items)
         } else {
@@ -662,18 +758,124 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         Ok(landed)
     }
 
-    /// Push one marshaled payload onto the backing the control tag names
-    /// now, recording nothing: each caller records the profile its kind of
-    /// send owes.
+    /// Push one marshaled payload, recording nothing: each caller records
+    /// the profile its kind of send owes. It goes through this thread's own
+    /// producer id, onto the backing the control tag names while that id is
+    /// the ring's one producer, and onto the ring otherwise, since the deque
+    /// takes one sender.
+    #[inline]
     fn push_payload(&self, payload: &[u8]) -> Result<(), ApiError> {
-        match self.control.load(Ordering::Acquire) {
-            TAG_RING => self.ring.try_send(0, payload).map_err(map_ring_err),
-            TAG_DEQUE => {
-                let mut slot = PassSlot([0u8; PAYLOAD_BYTES]);
-                slot.0[..payload.len()].copy_from_slice(payload);
-                self.deque.push(&slot).map_err(ApiError::from)
+        self.with_id(Side::Producer, |producer| {
+            let tag = if self.ring.active_producers() == 1 { self.control.load(Ordering::Acquire) } else { TAG_RING };
+            match tag {
+                TAG_RING => self.ring.try_send(producer, payload).map_err(map_ring_err),
+                TAG_DEQUE => {
+                    let mut slot = PassSlot([0u8; PAYLOAD_BYTES]);
+                    slot.0[..payload.len()].copy_from_slice(payload);
+                    self.deque.push(&slot).map_err(ApiError::from)
+                }
+                _ => Err(ApiError::Transport(TransportError::Other)),
             }
-            _ => Err(ApiError::Transport(TransportError::Other)),
+        })?
+    }
+
+    /// Whether this thread, given a producer id of its own if it has none,
+    /// is the ring's one producer, the condition for the deque and the KHL
+    /// side path, each of which takes one sender.
+    #[inline]
+    fn sole_sender(&self) -> Result<bool, ApiError> {
+        self.with_id(Side::Producer, |_| self.ring.active_producers() == 1)
+    }
+
+    /// Run `op` with this thread's id for `side` on the ring, registered on
+    /// the thread's first send or receive through this handle and kept until
+    /// the thread exits or the handle drops. A thread whose locals are torn
+    /// down registers an id for this one call and gives it back after.
+    #[inline(always)]
+    fn with_id<R>(&self, side: Side, op: impl FnOnce(usize) -> R) -> Result<R, ApiError> {
+        let (handle, producer, consumer) = THIS_IPC.get();
+        if handle == self.handle_id {
+            let id = match side {
+                Side::Producer => producer,
+                Side::Consumer => consumer,
+            };
+            if id != NO_ID {
+                return Ok(op(id));
+            }
+        }
+        self.with_id_slow(side, op)
+    }
+
+    /// [`with_id`](Self::with_id) for a thread with no id for `side` named in
+    /// THIS_IPC for this handle.
+    #[cold]
+    #[inline(never)]
+    fn with_id_slow<R>(&self, side: Side, op: impl FnOnce(usize) -> R) -> Result<R, ApiError> {
+        match IPC_IDS.try_with(|table| self.this_threads_id(&mut table.borrow_mut(), side)) {
+            Ok(id) => Ok(op(id?)),
+            // This thread's locals are torn down: an id for this call alone.
+            Err(_torn_down) => {
+                let id = self.register(side)?;
+                let done = op(id);
+                self.unregister(side, id);
+                Ok(done)
+            }
+        }
+    }
+
+    /// This thread's id for `side` on this handle's ring, from `table`, the
+    /// thread's own: registered, and the thread's entry recorded with the
+    /// handle, when it has none; then named in THIS_IPC beside the thread's
+    /// other id on this handle.
+    fn this_threads_id(&self, table: &mut IdsTable, side: Side) -> Result<usize, ApiError> {
+        let me = crate::process_identity::current();
+        let ids = match table.0.iter().find(|ids| ids.handle == self.handle_id && ids.holder == me) {
+            Some(ids) => Arc::clone(ids),
+            None => {
+                // An entry of another process is a forked child's copy of its
+                // parent's; one given back while this thread lives was given
+                // back by its handle's drop, so its handle is gone.
+                table.0.retain(|ids| ids.holder == me && !ids.given.load(Ordering::Acquire));
+                let ids = Arc::new(ThreadIds {
+                    handle: self.handle_id,
+                    holder: me,
+                    producer: AtomicUsize::new(NO_ID),
+                    consumer: AtomicUsize::new(NO_ID),
+                    given: AtomicBool::new(false),
+                    ring: Arc::downgrade(&self.ring),
+                });
+                self.thread_ids.push(Arc::clone(&ids));
+                table.0.push(Arc::clone(&ids));
+                ids
+            }
+        };
+        let slot = match side {
+            Side::Producer => &ids.producer,
+            Side::Consumer => &ids.consumer,
+        };
+        let mut id = slot.load(Ordering::Acquire);
+        if id == NO_ID {
+            id = self.register(side)?;
+            slot.store(id, Ordering::Release);
+        }
+        THIS_IPC.set((self.handle_id, ids.producer.load(Ordering::Acquire), ids.consumer.load(Ordering::Acquire)));
+        Ok(id)
+    }
+
+    /// Register an id for `side` on this handle's ring.
+    fn register(&self, side: Side) -> Result<usize, ApiError> {
+        match side {
+            Side::Producer => self.ring.register_producer(),
+            Side::Consumer => self.ring.register_consumer(),
+        }
+        .map_err(|e| ApiError::Io(std::io::Error::other(format!("ring registration: {e:?}"))))
+    }
+
+    /// Give back `id`, registered for `side` on this handle's ring.
+    fn unregister(&self, side: Side, id: usize) {
+        match side {
+            Side::Producer => self.ring.unregister_producer(id),
+            Side::Consumer => self.ring.unregister_consumer(id),
         }
     }
 
@@ -827,7 +1029,7 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         // path is 56 bytes per `PAYLOAD_BYTES`.
         let mut out = [0u8; crate::adaptive_ring::ADAPTIVE_SPSC_PAYLOAD_BYTES];
         match tag {
-            TAG_RING => match self.ring.try_recv(0, &mut out) {
+            TAG_RING => match self.with_id(Side::Consumer, |consumer| self.ring.try_recv(consumer, &mut out))? {
                 Ok(n) => Ok(Some(T::unmarshal(&out[..n.min(out.len())])?)),
                 // Nothing queued is `None`; the ring refusing the pop for
                 // another reason is the transport's error.
@@ -1074,6 +1276,11 @@ impl<T: Marshal + Copy + 'static> AdaptiveIpc<T> {
         let target_shape = snap.inferred_shape(self.n_consumers);
         let target_family = MmfDispatcher::pick(target_shape);
         let active = self.active_family();
+        // The deque takes one sender, so a handle that more than one
+        // producer sends through stays where it is.
+        if matches!(target_family, MmfFamily::SharedDeque(_)) && self.ring.active_producers() > 1 {
+            return Ok(None);
+        }
         if target_family != active {
             self.migrate_to(target_family)?;
             return Ok(Some(target_family));
@@ -1126,7 +1333,15 @@ pub fn unlink(base_path: impl AsRef<Path>, max_producers: usize) -> UnlinkReport
 }
 
 impl<T: Marshal + Copy + 'static> Drop for AdaptiveIpc<T> {
+    /// Give back the ids threads of this process hold through this handle,
+    /// then remove the endpoint's files.
     fn drop(&mut self) {
+        let me = crate::process_identity::current();
+        for ids in self.thread_ids.take_all() {
+            if ids.holder == me && !ids.given.swap(true, Ordering::AcqRel) {
+                ids.give_back(&self.ring);
+            }
+        }
         let report = unlink(&self.base_path, self.ring.max_producers());
         // A Drop has no caller to hand a refusal to, so a file left behind
         // is reported here.
@@ -1998,19 +2213,24 @@ mod tests {
         assert_eq!(drain(&ipc), run[..12].to_vec());
     }
 
-    /// A batch into a full KHL side path waits for room rather than
-    /// failing, and lands once a receive makes some.
+    /// A batch from a handle's one sender into a full KHL side path waits
+    /// for room rather than failing, and lands once a receive makes some.
     #[test]
     fn send_batch_waits_for_room_on_a_full_side_path() {
         let shape = MmfWorkloadShape::StreamingMpmc { n_producers: 1, n_consumers: 1 };
         let ipc: Arc<AdaptiveIpc<u64>> =
             Arc::new(AdaptiveIpc::create(tmp("khl_full"), shape, 4, 1).expect("create"));
-        let run: Vec<u64> = (0..30).collect();
-        assert_eq!(ipc.try_send_batch(&run).expect("fill the side path"), 12);
+        let (filled, on_filled) = std::sync::mpsc::channel();
         let sender = {
             let ipc = Arc::clone(&ipc);
-            std::thread::spawn(move || ipc.send_batch(&[100, 101]))
+            std::thread::spawn(move || {
+                let run: Vec<u64> = (0..30).collect();
+                assert_eq!(ipc.try_send_batch(&run).expect("fill the side path"), 12);
+                filled.send(()).expect("the test waits for the fill");
+                ipc.send_batch(&[100, 101])
+            })
         };
+        on_filled.recv().expect("the sender filled the side path");
         std::thread::sleep(Duration::from_millis(50));
         assert!(!sender.is_finished(), "a full side path holds the batch rather than failing it");
         for _ in 0..3 {
@@ -2038,5 +2258,131 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "files left behind: {left:?}");
         std::fs::remove_dir(&dir).expect("the folder goes");
+    }
+
+    /// Four sending and four receiving threads per round, fresh each round,
+    /// through one handle, as a pool of workers shares an endpoint: every
+    /// item arrives exactly once in every round, and each thread's exit
+    /// gives back the ids it registered.
+    #[test]
+    fn threads_sharing_a_handle_deliver_every_item_once() {
+        use std::sync::atomic::AtomicU8;
+        const THREADS: u64 = 4;
+        const PER: u64 = 1_000;
+        const TOTAL: u64 = THREADS * PER;
+        let shape = MmfWorkloadShape::StreamingMpmc { n_producers: 4, n_consumers: 4 };
+        let ipc = Arc::new(AdaptiveIpc::<u64>::create(tmp("shared_threads"), shape, 1024, 4).expect("create"));
+        for round in 0..64 {
+            let seen: Arc<Vec<AtomicU8>> = Arc::new((0..TOTAL).map(|_| AtomicU8::new(0)).collect());
+            let got = Arc::new(AtomicU64::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let receivers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (ipc, seen, got, stop) = (Arc::clone(&ipc), Arc::clone(&seen), Arc::clone(&got), Arc::clone(&stop));
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            match ipc.recv() {
+                                Ok(v) => {
+                                    let copies = seen[v as usize].fetch_add(1, Ordering::AcqRel);
+                                    assert_eq!(copies, 0, "round {round}: item {v} arrived twice");
+                                    got.fetch_add(1, Ordering::AcqRel);
+                                }
+                                Err(ApiError::Transport(TransportError::Empty)) => std::hint::spin_loop(),
+                                Err(e) => panic!("recv: {e:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let senders: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let ipc = Arc::clone(&ipc);
+                    std::thread::spawn(move || {
+                        for i in 0..PER {
+                            let v = t * PER + i;
+                            loop {
+                                match ipc.send(&v) {
+                                    Ok(()) => break,
+                                    Err(ApiError::Transport(TransportError::Full)) => std::hint::spin_loop(),
+                                    Err(e) => panic!("send: {e:?}"),
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for s in senders {
+                s.join().expect("a sender");
+            }
+            let mut last = (got.load(Ordering::Acquire), std::time::Instant::now());
+            while got.load(Ordering::Acquire) < TOTAL {
+                let now = got.load(Ordering::Acquire);
+                if now != last.0 {
+                    last = (now, std::time::Instant::now());
+                }
+                assert!(last.1.elapsed() < Duration::from_secs(10), "round {round}: {now} of {TOTAL} items arrived, then none for 10 s");
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+            for r in receivers {
+                r.join().expect("a receiver");
+            }
+            assert_eq!(ipc.ring_handle().active_producers(), 0, "round {round}: the senders' exits gave their ids back");
+        }
+    }
+
+    /// A thread's first send registers a producer of its own, a second
+    /// thread's another, and each thread's exit gives its id back.
+    #[test]
+    fn each_sending_thread_holds_a_producer_id_until_it_exits() {
+        let shape = MmfWorkloadShape::StreamingMpmc { n_producers: 1, n_consumers: 1 };
+        let ipc = Arc::new(AdaptiveIpc::<u64>::create(tmp("thread_ids"), shape, 64, 1).expect("create"));
+        assert_eq!(ipc.ring_handle().active_producers(), 0, "the handle registers nothing as it is made");
+        ipc.send(&1).expect("send");
+        assert_eq!(ipc.ring_handle().active_producers(), 1, "this thread's first send registered its producer");
+        ipc.send(&2).expect("send");
+        assert_eq!(ipc.ring_handle().active_producers(), 1, "and its later sends reuse it");
+        let (sent, on_sent) = std::sync::mpsc::channel();
+        let (leave, on_leave) = std::sync::mpsc::channel::<()>();
+        let other = {
+            let ipc = Arc::clone(&ipc);
+            std::thread::spawn(move || {
+                ipc.send(&3).expect("send");
+                sent.send(()).expect("the test waits");
+                on_leave.recv().expect("the test lets it leave");
+            })
+        };
+        on_sent.recv().expect("the other thread sent");
+        assert_eq!(ipc.ring_handle().active_producers(), 2, "another thread's send registered a producer of its own");
+        leave.send(()).expect("the other thread waits");
+        other.join().expect("the other thread");
+        assert_eq!(ipc.ring_handle().active_producers(), 1, "its exit gave its id back");
+        let mut got: Vec<u64> = (0..3).map(|_| ipc.recv().expect("an item")).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 2, 3]);
+    }
+
+    /// A handle dropped while a thread that sent through it lives gives
+    /// that thread's id back, and the thread's exit after finds nothing
+    /// left to give.
+    #[test]
+    fn a_dropped_handle_gives_back_a_living_threads_ids() {
+        let shape = MmfWorkloadShape::StreamingMpmc { n_producers: 1, n_consumers: 1 };
+        let ipc = Arc::new(AdaptiveIpc::<u64>::create(tmp("drop_ids"), shape, 64, 1).expect("create"));
+        let (sent, on_sent) = std::sync::mpsc::channel();
+        let (leave, on_leave) = std::sync::mpsc::channel::<()>();
+        let thread = {
+            let ipc = Arc::clone(&ipc);
+            std::thread::spawn(move || {
+                ipc.send(&1).expect("send");
+                drop(ipc);
+                sent.send(()).expect("the test waits");
+                on_leave.recv().expect("the test lets it leave");
+            })
+        };
+        on_sent.recv().expect("the thread sent");
+        drop(ipc);
+        leave.send(()).expect("the thread waits");
+        thread.join().expect("the thread's exit, after its handle, ends cleanly");
     }
 }

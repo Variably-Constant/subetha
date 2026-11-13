@@ -205,8 +205,27 @@ and earlier list their changes by kind alone.
 - The locks, on every surface: the shared and blocking reader-writer
   locks, the shared and blocking semaphores and the owner lease. A role
   one process holds at a time is claimed through the leader election.
+- An adaptive ring's merge drainer lease and its multi-consumer ring
+  ownership. No consumer is refused while another drains, and nothing
+  hands rings over as consumers come and go.
 
 #### Fixed
+
+- An adaptive ring no longer strands a producer. A producer whose lane
+  stayed in a shape the ring had left after its peers went could wait on
+  a full lane for ever, because no consumer drained that lane. Any
+  consumer now takes any item of the multi-consumer shape by one
+  compare-and-swap on its lane, a receive answers empty only after
+  looking at every lane, and a merge-ordered receive claims the
+  lowest-stamped head it finds the same way.
+- An `AdaptiveIpc` handle shared by several threads delivers each item
+  once. Each thread sends and receives on ids of its own, registered on
+  first use and given back when the thread exits or the handle drops;
+  threads that shared the handle's one producer and one consumer id lost
+  items or received one twice.
+- Two producers registered on an adaptive ring before any consumer no
+  longer overwrite each other's items: one producer at a time pushes the
+  single-producer core, and the others push their own lanes.
 
 - On Linux, FreeBSD and macOS a structure built on a mapped file closes
   the file's descriptor as soon as the file is mapped, where each handle
@@ -419,6 +438,17 @@ and earlier list their changes by kind alone.
 
 #### Breaking
 
+- The adaptive ring's lease and ownership API is gone:
+  `RingError::NotDrainer`, `DRAINER_GRACE_EPOCHS`,
+  `AdaptiveRing::release_drainer`, `tick_drainer_epoch` and
+  `ownership_snapshot`, `adaptive_ring::takeovers_observed`,
+  `OrderingRegion`'s `try_acquire_drainer`, `release_drainer`,
+  `current_drainer`, `drainer_beat`, `tick_drainer_epoch` and
+  `lease_generation`, and `PeerDirectory`'s `ring_owner`,
+  `try_claim_ring`, `request_handoff`, `apply_handoff`, `transfer_ring`,
+  `try_takeover` and `OWNER_NONE`. The ordering region and the peer
+  directory keep their layouts: the words the lease and the owner table
+  held stay reserved and zero.
 - `SharedUmbraPointer::from_region_alloc_content_prefix` requires
   `T: Marshal` and takes the prefix from the first 4 bytes of the encoding,
   as `UmbraPointer::with_content_prefix` does. `UmbraExtension` requires
@@ -1617,6 +1647,8 @@ and earlier list their changes by kind alone.
 
 #### Breaking
 
+- `SUBETHA_E_RING_NOT_DRAINER` (105) is gone: no call returns it, and no
+  other code takes its number.
 - The cell takes any number of writers at once, none waiting on another,
   over the cell's new 4,096-byte layout. `subetha_cell_version` writes a
   `uint64_t` counting the writes that landed, one per write, where it wrote

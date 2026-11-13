@@ -166,10 +166,7 @@ impl LocaleAdaptiveRing {
     /// transfer drains them: under the merge the drain order is stamp
     /// order, so the destination preserves global order. Under
     /// `Unordered` the transfer's round-robin drain can reorder items
-    /// across producers, as a shape morph can. The
-    /// migrating thread auto-acquires the drainer lease; a live
-    /// drainer in another process makes `migrate_to` fail with the
-    /// transfer's `NotDrainer` error rather than corrupting order.
+    /// across producers, as a shape morph can.
     pub fn create_with_ordering_stamps(
         base_path: impl Into<PathBuf>,
         max_producers: usize,
@@ -974,8 +971,8 @@ mod tests {
     }
 
     /// An id past the consumer ceiling names no consumer on any backing:
-    /// one that truncates to a live consumer's slot, or to the no-owner
-    /// mark, moves no ring and releases nothing.
+    /// one that truncates to a live consumer's slot, or to `u16::MAX`,
+    /// releases nothing.
     #[test]
     fn a_consumer_id_past_the_ceiling_changes_nothing() {
         let path = tmp("unregister_past_ceiling");
@@ -987,24 +984,24 @@ mod tests {
         let first = ring.register_consumer().expect("a first consumer");
         ring.register_consumer().expect("a second consumer");
         let backings = [("anonymous", &ring.anon), ("shared-memory", &ring.shmfs), ("file", &ring.file)];
-        let before: Vec<_> = backings.iter().map(|(_, b)| (b.consumer_ids(), b.ownership_snapshot())).collect();
+        let before: Vec<_> = backings.iter().map(|(_, b)| b.consumer_ids()).collect();
         assert!(
-            before.iter().all(|(_, owners)| owners.iter().any(|&(_, owner, _)| usize::from(owner) == first)),
-            "consumer {first} owns a ring on every backing: {before:?}"
+            before.iter().all(|ids| ids.contains(&first)),
+            "consumer {first} is registered on every backing: {before:?}"
         );
         ring.unregister_consumer((1 << 16) + first);
         ring.unregister_consumer(usize::from(u16::MAX));
         for ((name, backing), was) in backings.iter().zip(&before) {
-            assert_eq!(&(backing.consumer_ids(), backing.ownership_snapshot()), was, "the {name} backing changed");
+            assert_eq!(&backing.consumer_ids(), was, "the {name} backing changed");
         }
     }
 
-    /// A consumer that leaves hands the ring it owned to one that remains,
-    /// and the hand-off wakes that consumer while it waits on its own empty
-    /// rings, though the ring keeps its shape: one producer and three
-    /// consumers, then two, is the multi-consumer shape both times.
+    /// A consumer that leaves takes nothing with it: a consumer waiting
+    /// beside it receives the item sent before, and the ring keeps its
+    /// shape, since one producer and three consumers, then two, is the
+    /// multi-consumer shape both times.
     #[test]
-    fn a_consumer_leaving_wakes_the_waiter_it_hands_its_ring_to() {
+    fn a_consumer_leaving_leaves_the_item_to_one_that_waits() {
         use crate::blocking_locale_ring::{BlockingLocaleRing, MAX_WAITERS_DEFAULT};
         use crate::test_races::LOST;
 
@@ -1015,14 +1012,7 @@ mod tests {
         let blocking = Arc::new(BlockingLocaleRing::anon(Arc::clone(&ring), MAX_WAITERS_DEFAULT).expect("its wakers"));
         let producer = ring.register_producer().expect("a producer");
         let consumers: Vec<usize> = (0..3).map(|_| ring.register_consumer().expect("a consumer")).collect();
-        let owners = ring.anon.ownership_snapshot();
-        let leaver = owners
-            .iter()
-            .find(|&&(r, _, _)| r == 0)
-            .map(|&(_, owner, _)| usize::from(owner))
-            .expect("the producer's ring is published");
-        assert!(consumers.contains(&leaver), "a registered consumer owns the producer's ring: {owners:?}");
-        let heir = *consumers.iter().find(|&&c| c != leaver).expect("another consumer remains");
+        let (leaver, heir) = (consumers[0], consumers[1]);
         ring.try_send(producer, &7u64.to_le_bytes()).expect("a send");
         let waiter = {
             let blocking = Arc::clone(&blocking);
@@ -1036,9 +1026,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let shape = ring.anon.current_shape();
         ring.unregister_consumer(leaver);
-        assert_eq!(ring.anon.current_shape(), shape, "the ring kept its shape, so no morph woke the waiter");
+        assert_eq!(ring.anon.current_shape(), shape, "the ring kept its shape");
         let received = waiter.join().expect("the waiter finished");
-        assert_eq!(received.expect("the waiter received within the bound"), 7, "the heir reads the item it was handed");
+        assert_eq!(received.expect("the waiter received within the bound"), 7, "the waiting consumer reads the item");
     }
 
     /// A locale ring's sidecar opens what another handle publishes into

@@ -28,13 +28,8 @@
 //! |---|---|---|---|
 //! | [`mpmc_ring`] `SharedRingMpmc` | N | M | N Lamport SPSC rings; each consumer sole-drains a round-robin subset, so neither side CASes |
 //! | [`shared_deque`] `SharedDeque` | **1** | N | Chase-Lev: the owner's `bottom` push/pop is a Relaxed store with no CAS. A second producer races the index |
-//! | [`adaptive_ring`] under `MergeByStamp` / `MergeStrict` | N | **1** | the k-way merge that makes stamps monotone runs under the single-drainer lease |
+//! | [`adaptive_ring`] under `MergeByStamp` / `MergeStrict` | N | M | each pop claims the lowest-stamped head it finds by compare-and-swap, with no lease, whatever the consumer count |
 //! | [`spsc_ring`] | 1 | 1 | pure Lamport |
-//!
-//! A consumer that holds no drainer lease on a merge-ordered
-//! [`adaptive_ring`] never makes progress and spins; the lease has to be
-//! acquired and renewed, and a silent drainer becomes preemptible after
-//! a grace window counted in drainer epochs.
 //!
 //! [`dispatch_deque`] routes across the deque family by `WorkloadShape`
 //! when the choice is per-call rather than fixed.
@@ -550,7 +545,7 @@ pub use adaptive_ring::{
     DefaultRingShapePolicy, OrderingPolicy, OrderingPolicyObservation,
     PinnedRing, PolicyObservation, QosRingShapePolicy, RingShape,
     RingShapePolicy, ADAPTIVE_SPSC_PAYLOAD_BYTES,
-    ADAPTIVE_VYUKOV_PAYLOAD_BYTES, DRAINER_GRACE_EPOCHS,
+    ADAPTIVE_VYUKOV_PAYLOAD_BYTES,
 };
 pub use cache_ops::{cldemote, has_cldemote, prefetchw, sfence};
 pub use mmf_warm::{warm_mmap, warm_region};

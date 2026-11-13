@@ -50,7 +50,7 @@
 
 use std::cell::UnsafeCell;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
@@ -171,15 +171,6 @@ thread_local! {
 pub(crate) fn set_pop_context(consumer: usize, shape: u8) {
     POP_CONTEXT.with(|c| {
         let (_, _, ring) = c.get();
-        c.set((consumer, shape, ring));
-    });
-}
-
-/// Record which ring of a grid is about to be popped, so the panic can
-/// dump that ring's history rather than the whole trace.
-pub(crate) fn set_pop_ring(ring: usize) {
-    POP_CONTEXT.with(|c| {
-        let (consumer, shape, _) = c.get();
         c.set((consumer, shape, ring));
     });
 }
@@ -541,6 +532,29 @@ impl SpscRingCore {
         Ok(())
     }
 
+    /// [`try_push`](Self::try_push) of a whole slot onto a core whose
+    /// consumers claim items with
+    /// [`try_claim_pop_if`](Self::try_claim_pop_if) or
+    /// [`try_claim_at`](Self::try_claim_at). A consumer that lost its claim
+    /// can still be copying a slot the producer refills, so the slot is
+    /// stored a whole element at a time.
+    #[inline]
+    pub(crate) fn try_push_image(&self, image: &[u8; SPSC_PAYLOAD_BYTES]) -> Result<(), RingError> {
+        let header = self.header();
+        let head = header.head.load(Ordering::Relaxed);
+        let tail = header.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= self.capacity as u64 {
+            return Err(RingError::Full);
+        }
+        let slot = self.slot(head as usize);
+        // SAFETY: the slot is one 64-byte aligned line of the mapping, and the
+        // sole producer is the only writer of a slot the tail has passed.
+        unsafe { crate::atomic_copy::store(slot.payload.get(), image) };
+        header.head.store(head + 1, Ordering::Release);
+        crate::cache_ops::cldemote(slot as *const SpscSlot as *const u8);
+        Ok(())
+    }
+
     /// SPSC pop. **Caller is the sole consumer.** Lamport pattern:
     /// read head to check emptiness, read payload, Release-store tail
     /// to free the slot.
@@ -600,6 +614,97 @@ impl SpscRingCore {
         // The freed slot's next toucher is the producer core.
         crate::cache_ops::cldemote(slot as *const SpscSlot as *const u8);
         Ok((SPSC_PAYLOAD_BYTES, kind))
+    }
+
+    /// [`try_pop_if`](Self::try_pop_if) on a core any number of consumers
+    /// pop: the slot is copied a whole element at a time straight into
+    /// `out`, then claimed by one compare-and-swap of the tail, so an item
+    /// goes to the one consumer whose swap moves the tail past it. A lost
+    /// swap retries from the tail it found. An item of a kind `accept`
+    /// refuses stays on the ring, and the call returns
+    /// [`RingError::NotAFrame`] once a reread of the tail shows no consumer
+    /// took the slot during the copy.
+    #[inline]
+    pub(crate) fn try_claim_pop_if(&self, out: &mut [u8], accept: impl Fn(u8) -> bool) -> Result<(usize, u8), RingError> {
+        if out.len() < SPSC_PAYLOAD_BYTES {
+            return Err(RingError::PayloadTooLarge);
+        }
+        let header = self.header();
+        let mut tail = header.tail.load(Ordering::Acquire);
+        loop {
+            let head = header.head.load(Ordering::Acquire);
+            if tail == head {
+                return Err(RingError::Empty);
+            }
+            let slot = self.slot(tail as usize);
+            // SAFETY: the slot is one 64-byte aligned line of the mapping and
+            // `out` holds at least 64 bytes no one else touches. A slot another
+            // consumer claimed while the producer refills it copies as whole
+            // elements of one item or the next, and the tail check discards it.
+            unsafe {
+                crate::atomic_copy::load_bytes(out.as_mut_ptr(), slot.payload.get() as *const u8, SPSC_PAYLOAD_BYTES);
+            }
+            let kind = out[SPSC_PAYLOAD_BYTES - 1];
+            if !accept(kind) {
+                fence(Ordering::Acquire);
+                let now = header.tail.load(Ordering::Relaxed);
+                if now == tail {
+                    return Err(RingError::NotAFrame);
+                }
+                tail = now;
+                continue;
+            }
+            match header.tail.compare_exchange_weak(tail, tail + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    // The freed slot's next toucher is the producer core.
+                    crate::cache_ops::cldemote(slot as *const SpscSlot as *const u8);
+                    return Ok((SPSC_PAYLOAD_BYTES, kind));
+                }
+                Err(now) => tail = now,
+            }
+        }
+    }
+
+    /// The next item's tail and its first eight bytes, read whole, for a
+    /// merge that compares several cores' heads before it claims one; `None`
+    /// when the core is empty. The word can come from a slot another
+    /// consumer took meanwhile; the claim at that tail then fails.
+    #[inline]
+    pub(crate) fn peek_head_word(&self) -> Option<(u64, u64)> {
+        let header = self.header();
+        let tail = header.tail.load(Ordering::Acquire);
+        let head = header.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let slot = self.slot(tail as usize);
+        // SAFETY: a slot's first word is 64-byte aligned and in the mapping.
+        let word = unsafe { crate::atomic_copy::load_word(slot.payload.get() as *const u64) };
+        Some((tail, word))
+    }
+
+    /// Claim the item at `tail`, which [`peek_head_word`](Self::peek_head_word)
+    /// read: the slot's bytes from `skip` on, a multiple of 8, are copied a
+    /// whole element at a time straight into the front of `out`, then one
+    /// compare-and-swap moves the tail past the item. False when another
+    /// consumer moved the tail first, and `out` then holds nothing to read.
+    #[inline]
+    pub(crate) fn try_claim_at(&self, tail: u64, skip: usize, out: &mut [u8]) -> bool {
+        let len = SPSC_PAYLOAD_BYTES - skip;
+        assert!(skip.is_multiple_of(8) && out.len() >= len, "a claim copies whole words into room for them");
+        let slot = self.slot(tail as usize);
+        // SAFETY: the bytes from `skip` on are 8-byte aligned, `len` a
+        // multiple of 8, and `out` holds `len` bytes no one else touches; a
+        // copy of a slot already taken and refilled is discarded below.
+        unsafe {
+            crate::atomic_copy::load_bytes(out.as_mut_ptr(), (slot.payload.get() as *const u8).add(skip), len);
+        }
+        if self.header().tail.compare_exchange(tail, tail + 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        // The freed slot's next toucher is the producer core.
+        crate::cache_ops::cldemote(slot as *const SpscSlot as *const u8);
+        true
     }
 
     /// Peek the next slot without copying or releasing it. Returns

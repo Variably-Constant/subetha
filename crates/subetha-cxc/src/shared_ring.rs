@@ -429,12 +429,6 @@ pub enum RingError {
     InvalidArgument(&'static str),
     /// An ordering region names a stamp kind this build does not read.
     UnknownStampKind(u32),
-    /// Merge-mode pop on a multi-consumer ring requires the drainer
-    /// lease and another consumer currently holds it. The caller
-    /// backs off and retries; when the holder releases (or its
-    /// heartbeat goes stale past the grace window) a later pop
-    /// acquires the lease automatically.
-    NotDrainer,
     /// Reserved. The adaptive ring walks every backing it has used
     /// for the ring's life, so a morph is never deferred behind one
     /// and nothing returns this.
@@ -463,7 +457,6 @@ impl std::fmt::Display for RingError {
             Self::UnknownStampKind(k) => {
                 write!(f, "the ordering region names stamp kind {k}, which this build does not read")
             }
-            Self::NotDrainer => write!(f, "another consumer holds the drainer lease"),
             Self::StaleBacklog => write!(f, "a morph was deferred behind an undrained backing"),
             Self::NotAFrame => write!(f, "the next item is a plain item, not a frame"),
             Self::IoError(e) => write!(f, "io: {e}"),
@@ -483,7 +476,6 @@ impl std::error::Error for RingError {
             | Self::Stamped
             | Self::InvalidArgument(_)
             | Self::UnknownStampKind(_)
-            | Self::NotDrainer
             | Self::StaleBacklog
             | Self::NotAFrame => None,
         }

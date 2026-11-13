@@ -49,9 +49,7 @@ use crate::cross_process_waker::CrossProcessWaker;
 use crate::frame_ring::{FrameClass, LayoutHint};
 use crate::frame_region::FrameRegion;
 use crate::move_watch::MoveWatch;
-use crate::peer_directory::{
-    PeerDirectory, CONSUMER_SLOT_CEILING, OWNER_NONE,
-};
+use crate::peer_directory::{PeerDirectory, CONSUMER_SLOT_CEILING};
 
 use crate::ordering::{
     default_stamp_kind, ordering_region_size, stamp_now, OrderingMode,
@@ -60,11 +58,6 @@ use crate::ordering::{
 use crate::qos_policy::Ordering as QosOrdering;
 use crate::shared_ring::{RingError, SharedRing, PAYLOAD_BYTES};
 use crate::spsc_ring::{SpscRingCore, SPSC_PAYLOAD_BYTES};
-
-/// Grace window (in drainer epochs) before a silent merge drainer
-/// becomes preemptible. The sidecar ticks one epoch per scan, so
-/// the default tolerates three missed scans.
-pub const DRAINER_GRACE_EPOCHS: u64 = 3;
 
 /// The four ring shapes this primitive can host. Stored in the
 /// shape tag as the discriminant `u8`.
@@ -112,6 +105,14 @@ fn plain_fits(payload: &[u8]) -> Result<(), RingError> {
         return Err(RingError::PayloadTooLarge);
     }
     Ok(())
+}
+
+/// `payload` as a whole slot: its bytes, then zeros.
+#[inline]
+fn slot_image(payload: &[u8]) -> [u8; SPSC_PAYLOAD_BYTES] {
+    let mut image = [0u8; SPSC_PAYLOAD_BYTES];
+    image[..payload.len()].copy_from_slice(payload);
+    image
 }
 
 /// What [`AdaptiveRing::recv_any`] took off the ring.
@@ -467,12 +468,6 @@ struct OrderingState {
 struct SeenLine {
     stamp: AtomicU64,
     mode_tag: AtomicU32,
-    /// Last drainer-lease generation this consumer verified its
-    /// lease at. Per-pop verification is one load of the region's
-    /// quiet generation line compared against this consumer-local
-    /// value; only a change runs the full lease handshake on the
-    /// stamp-hot header line. `u64::MAX` = never verified.
-    lease_gen: AtomicU64,
 }
 
 impl SeenLine {
@@ -480,15 +475,8 @@ impl SeenLine {
         Self {
             stamp: AtomicU64::new(0),
             mode_tag: AtomicU32::new(OrderingMode::Unordered as u32),
-            lease_gen: AtomicU64::new(u64::MAX),
         }
     }
-}
-
-/// Drainer-lease token for this process + consumer slot.
-#[inline]
-fn drainer_token(consumer_id: usize) -> u64 {
-    ((std::process::id() as u64) << 32) | (consumer_id as u64 & 0xFFFF_FFFF)
 }
 
 struct MpscBacking {
@@ -510,16 +498,21 @@ struct MpmcBacking {
     consumer_cursors: Vec<PaddedCursor>,
 }
 
-/// Cache-line-aligned `AtomicUsize` wrapper. Used for MPMC consumer
-/// round-robin cursors so per-consumer writes do not pollute the
-/// L1 cache lines of sibling consumers. The second field rate-limits
-/// that consumer's crash-takeover pid probes.
+/// One MPMC consumer's pop count, on a cache line of its own so one
+/// consumer's writes do not pollute a sibling's L1 line.
 #[repr(align(64))]
-struct PaddedCursor(AtomicUsize, AtomicUsize);
+struct PaddedCursor {
+    /// MPMC pops this consumer has made, the FOREIGN_EVERY count.
+    calls: AtomicUsize,
+}
+
+/// An MPMC pop looks at one ring besides its own first once in this many
+/// calls.
+const FOREIGN_EVERY: usize = 64;
 
 fn consumer_cursor_table() -> Vec<PaddedCursor> {
     (0..CONSUMER_SLOT_CEILING)
-        .map(|_| PaddedCursor(AtomicUsize::new(0), AtomicUsize::new(0)))
+        .map(|_| PaddedCursor { calls: AtomicUsize::new(0) })
         .collect()
 }
 
@@ -1964,51 +1957,19 @@ impl AdaptiveRing {
     }
 
     /// What follows a consumer's claim once it is admitted: the reader
-    /// designation, ring ownership across the new consumer set, the
-    /// topology sync and the shape the counts call for.
+    /// designation, the topology sync and the shape the counts call for.
     fn consumer_admitted(&self) {
         self.designate_single_reader();
-        self.rebalance_ownership();
         self.ensure_synced();
         self.reshape_for_counts();
     }
 
-    /// Unregister a consumer slot. The leaving consumer transfers
-    /// its MPMC ring ownership to the remaining consumers itself
-    /// (it is the single owner, so the direct transfer is safe),
-    /// then releases the slot. An id at or past
-    /// [`CONSUMER_SLOT_CEILING`] names no consumer and is ignored. A
-    /// ring handed over wakes every waiter the ring's moves wake, so a
-    /// consumer parked on its own empty rings finds the backlog it was
-    /// given.
+    /// Unregister a consumer slot. Any consumer takes any MPMC item, so
+    /// nothing the leaving consumer would have taken waits on it. An id at
+    /// or past [`CONSUMER_SLOT_CEILING`] names no consumer and is ignored.
     pub fn unregister_consumer(&self, consumer_id: usize) {
         if consumer_id >= CONSUMER_SLOT_CEILING {
             return;
-        }
-        let me = consumer_id as u16;
-        let remaining: Vec<u16> = self.directory.claimed_consumer_slots()
-            .into_iter()
-            .filter(|s| *s != me)
-            .collect();
-        let n = self.directory.published();
-        let mut handed = false;
-        for r in 0..n {
-            let (owner, _) = self.directory.ring_owner(r);
-            if owner == me {
-                handed = true;
-                let to = match remaining.get(r % remaining.len().max(1)) {
-                    Some(to) => *to,
-                    None => OWNER_NONE,
-                };
-                #[cfg(debug_assertions)]
-                crate::ring_trace::note(
-                    crate::ring_trace::What::Transferred,
-                    r,
-                    consumer_id,
-                    to as usize,
-                );
-                self.directory.transfer_ring(r, me, to);
-            }
         }
         #[cfg(debug_assertions)]
         crate::ring_trace::note(
@@ -2020,98 +1981,6 @@ impl AdaptiveRing {
         self.directory.release_consumer_slot(consumer_id);
         self.designate_single_reader();
         self.reshape_for_counts();
-        if handed {
-            self.moves.moved();
-        }
-    }
-
-    /// Report a scan that found nothing to pop while a ring owned by
-    /// another consumer holds items. The caller may own rings and find
-    /// them empty, or own none at all; the ownership table says which,
-    /// and both read from outside as a consumer sitting idle.
-    fn note_scan_empty_while_others_hold(&self, consumer_id: usize, rings: usize) {
-        if !ring_debug() {
-            return;
-        }
-        let current = self.current_shape();
-        ring_note(format_args!(
-            "consumer {consumer_id} scanned {rings} ring(s) and found \
-             nothing while another owner holds items; shape {current:?} \
-             also walking {:?}; ownership {:?}",
-            self.other_used_shapes(current).collect::<Vec<_>>(),
-            self.ownership_snapshot()
-        ));
-    }
-
-    /// Who owns each published MPMC ring and who it is being handed to:
-    /// `(ring, owner, pending)`, with [`OWNER_NONE`] for unowned and for
-    /// no pending handoff.
-    ///
-    /// A consumer draining nothing reads this to tell "owns no ring"
-    /// from "owns a ring that is empty". A ring whose pending target
-    /// never becomes its owner is a handoff the incumbent has not
-    /// applied, which it does only on a pop scan that reaches that ring.
-    pub fn ownership_snapshot(&self) -> Vec<(usize, u16, u16)> {
-        let n = self.directory.published();
-        (0..n)
-            .map(|r| {
-                let (owner, pending) = self.directory.ring_owner(r);
-                (r, owner, pending)
-            })
-            .collect()
-    }
-
-    /// Spread MPMC ring ownership round-robin over the current
-    /// consumer set: unowned rings are claimed directly for their
-    /// target; owned rings get a pending handoff their current
-    /// owner applies on its next pop scan (single-writer transfer,
-    /// so two consumers never drain one Lamport ring concurrently).
-    fn rebalance_ownership(&self) {
-        let slots = self.directory.claimed_consumer_slots();
-        if slots.is_empty() {
-            if ring_debug() {
-                ring_note(format_args!("rebalance found no claimed consumer slots"));
-            }
-            return;
-        }
-        let n = self.directory.published();
-        if ring_debug() {
-            ring_note(format_args!(
-                "rebalance over slots {slots:?}, {n} published ring(s)"
-            ));
-        }
-        for r in 0..n {
-            let desired = slots[r % slots.len()];
-            let (owner, pending) = self.directory.ring_owner(r);
-            if ring_debug() {
-                ring_note(format_args!(
-                    "  ring {r} owner {owner} pending {pending} -> {desired}"
-                ));
-            }
-            if owner == desired {
-                continue;
-            }
-            if owner == OWNER_NONE {
-                if self.directory.try_claim_ring(r, desired) {
-                    #[cfg(debug_assertions)]
-                    crate::ring_trace::note(
-                        crate::ring_trace::What::ClaimedUnowned,
-                        r,
-                        desired as usize,
-                        desired as usize,
-                    );
-                }
-            } else if pending != desired {
-                #[cfg(debug_assertions)]
-                crate::ring_trace::note(
-                    crate::ring_trace::What::RequestedHandoff,
-                    r,
-                    desired as usize,
-                    owner as usize,
-                );
-                self.directory.request_handoff(r, desired);
-            }
-        }
     }
 
     /// Current active producer count (shared across processes).
@@ -2223,23 +2092,6 @@ impl AdaptiveRing {
         Ok(())
     }
 
-    /// Voluntarily release the merge-drainer lease held by this
-    /// process + consumer slot. Returns `Ok(false)` when the lease
-    /// was not held.
-    pub fn release_drainer(&self, consumer_id: usize) -> Result<bool, RingError> {
-        let ord = self.ordering.as_ref().ok_or(RingError::NotStamped)?;
-        Ok(ord.region.release_drainer(drainer_token(consumer_id)))
-    }
-
-    /// Advance the drainer-lease epoch (dead-drainer takeover after
-    /// [`DRAINER_GRACE_EPOCHS`] missed beats). The QoS-aware sidecar
-    /// ticks this once per scan; standalone callers tick it
-    /// themselves.
-    pub fn tick_drainer_epoch(&self) -> Result<u64, RingError> {
-        let ord = self.ordering.as_ref().ok_or(RingError::NotStamped)?;
-        Ok(ord.region.tick_drainer_epoch())
-    }
-
     /// Direct access to the ordering region for composing wrappers:
     /// capacity morphs seed the fresh backing's region from the old
     /// one so counter stamps stay monotone across the swap, and
@@ -2262,7 +2114,7 @@ impl AdaptiveRing {
     pub fn try_send(&self, producer_id: usize, payload: &[u8]) -> Result<(), RingError> {
         self.ensure_synced();
         let current = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
-        let shape = self.lane_for(producer_id, current);
+        let shape = self.spsc_or_own(producer_id, self.lane_for(producer_id, current));
         if let Some(ord) = &self.ordering {
             let pushed = self.stamped_send_inner(ord, shape, producer_id, payload);
             if pushed.is_ok() {
@@ -2285,7 +2137,7 @@ impl AdaptiveRing {
                 let rings = self.mpmc.rings.load();
                 let ring = rings.get(producer_id)
                     .ok_or(RingError::PayloadTooLarge)?;
-                ring.try_push(payload)
+                ring.try_push_image(&slot_image(payload))
             }
             RingShape::Vyukov => self.vyukov.try_push(payload),
         };
@@ -2368,6 +2220,21 @@ impl AdaptiveRing {
         self.has_room_for(producer_id) && (Self::frame_inline(len, hint) || self.frame_region().has_free_block())
     }
 
+    /// `shape`, the backing `producer_id`'s push goes to, with the SPSC core
+    /// held by one producer: a producer whose push would land in SPSC while
+    /// another holds the core pushes its own MPSC ring, which is marked
+    /// walked first so a consumer drains it.
+    #[inline]
+    fn spsc_or_own(&self, producer_id: usize, shape: RingShape) -> RingShape {
+        if shape != RingShape::Spsc || self.directory.claim_spsc(producer_id) {
+            return shape;
+        }
+        if self.used_shapes.load(Ordering::Acquire) & (1 << RingShape::Mpsc as u8) == 0 {
+            self.mark_shape_used(RingShape::Mpsc);
+        }
+        RingShape::Mpsc
+    }
+
     /// Record that `producer_id`'s last push went to `shape`.
     fn note_lane(&self, producer_id: usize, shape: RingShape) {
         if let Some(last) = self.lane_shape.get(producer_id) {
@@ -2395,7 +2262,7 @@ impl AdaptiveRing {
     /// is stripped (callers see payload bytes only, `Ok(56)`), the
     /// inversion counter runs, and when the ordering mode is
     /// `MergeByStamp` / `MergeStrict` the pop k-way-merges ring
-    /// heads by stamp under the single-drainer lease.
+    /// heads by stamp, claiming the head it takes by compare-and-swap.
     pub fn try_recv(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, RingError> {
         self.ensure_synced();
         let shape = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
@@ -2721,7 +2588,7 @@ impl AdaptiveRing {
         plain_fits(payload)?;
         self.ensure_synced();
         let current = RingShape::from_u8(self.shape_tag.load(Ordering::Acquire));
-        let shape = self.lane_for(producer_id, current);
+        let shape = self.spsc_or_own(producer_id, self.lane_for(producer_id, current));
         let mut image = [0u8; SPSC_PAYLOAD_BYTES];
         image[..payload.len()].copy_from_slice(payload);
         image[PLAIN_ITEM_BYTES] = kind;
@@ -2733,7 +2600,7 @@ impl AdaptiveRing {
             }
             RingShape::Mpmc => {
                 let rings = self.mpmc.rings.load();
-                rings.get(producer_id).ok_or(RingError::PayloadTooLarge)?.try_push(&image)
+                rings.get(producer_id).ok_or(RingError::PayloadTooLarge)?.try_push_image(&image)
             }
             RingShape::Vyukov => self.vyukov.try_push_kind(payload, kind),
         };
@@ -2899,7 +2766,9 @@ impl AdaptiveRing {
         let mut buf = [0u8; SPSC_PAYLOAD_BYTES];
         buf[..STAMP_BYTES].copy_from_slice(&stamp.to_le_bytes());
         buf[STAMP_BYTES..STAMP_BYTES + payload.len()].copy_from_slice(payload);
-        let result = ring.try_push(&buf[..STAMP_BYTES + payload.len()]);
+        // A merge claims on every shape, so a stamped slot is always stored
+        // for claiming consumers.
+        let result = ring.try_push_image(&buf);
         ord.region.publish_watermark(producer_id, stamp);
         result
     }
@@ -2958,27 +2827,8 @@ impl AdaptiveRing {
                 Ok((STAMPED_PAYLOAD_BYTES, stamp))
             }
             OrderingMode::MergeByStamp | OrderingMode::MergeStrict => {
-                // Always hold the single-drainer lease: consumers can
-                // join at runtime, and a static 1-consumer bypass leaves
-                // a leaseless drainer racing a new joiner's leased one.
-                // Per-pop verification must stay off the
-                // stamp-hot header line (producers fetch_add it every
-                // push; each extra consumer load of it costs a cache
-                // transfer): one load of the quiet lease-generation
-                // line, compared to a consumer-local cache, and only a
-                // change (claim / takeover / release / epoch tick)
-                // runs the full lease handshake.
-                let seen = &ord.seen[consumer_id];
-                let lease_gen_now = ord.region.lease_generation();
-                if seen.lease_gen.load(Ordering::Relaxed) != lease_gen_now {
-                    if !ord.region.try_acquire_drainer(
-                        drainer_token(consumer_id),
-                        DRAINER_GRACE_EPOCHS,
-                    ) {
-                        return Err(RingError::NotDrainer);
-                    }
-                    seen.lease_gen.store(lease_gen_now, Ordering::Relaxed);
-                }
+                // Any consumer merges: each pop claims the lowest-stamped
+                // head by one compare-and-swap of that ring's tail.
                 // Merge within the shapes the ring has left until they
                 // drain, then the active shape. Their items predate the
                 // active ones (producers switched at the tag flip), so
@@ -3065,22 +2915,20 @@ impl AdaptiveRing {
             // Scalar min scan: the per-ring peek atomics dominate
             // the cost of each pass, so the comparison work is not
             // the bottleneck at realistic producer counts.
-            let mut best: Option<(usize, u64)> = None;
+            let mut best: Option<(usize, u64, u64)> = None;
             let mut any_empty = false;
             for (i, ring) in rings.iter().enumerate() {
-                match ring.peek_slot() {
-                    Some(peek) => {
-                        let s = u64::from_le_bytes(
-                            peek[..STAMP_BYTES].try_into().unwrap(),
-                        );
-                        if best.is_none_or(|(_, bs)| s < bs) {
-                            best = Some((i, s));
+                match ring.peek_head_word() {
+                    Some((tail, word)) => {
+                        let s = u64::from_le(word);
+                        if best.is_none_or(|(_, bs, _)| s < bs) {
+                            best = Some((i, s, tail));
                         }
                     }
                     None => any_empty = true,
                 }
             }
-            let Some((idx, stamp)) = best else {
+            let Some((idx, stamp, tail)) = best else {
                 return Err(RingError::Empty);
             };
 
@@ -3111,16 +2959,12 @@ impl AdaptiveRing {
                 continue;
             }
 
-            let peek = rings[idx].peek_slot().expect(
-                "single drainer holds the lease; a peeked head cannot vanish",
-            );
-            let confirmed_stamp = u64::from_le_bytes(
-                peek[..STAMP_BYTES].try_into().unwrap(),
-            );
-            out[..STAMPED_PAYLOAD_BYTES].copy_from_slice(&peek[STAMP_BYTES..]);
-            peek.confirm();
-            self.note_stamp(ord, consumer_id, mode, confirmed_stamp);
-            return Ok((STAMPED_PAYLOAD_BYTES, confirmed_stamp));
+            if !rings[idx].try_claim_at(tail, STAMP_BYTES, &mut out[..STAMPED_PAYLOAD_BYTES]) {
+                // Another consumer took this head first: merge again.
+                continue;
+            }
+            self.note_stamp(ord, consumer_id, mode, stamp);
+            return Ok((STAMPED_PAYLOAD_BYTES, stamp));
         }
     }
 
@@ -3184,13 +3028,11 @@ impl AdaptiveRing {
         Err(RingError::Empty)
     }
 
-    /// MPMC pop through the shared ownership table: this consumer
-    /// drains exactly the rings whose owner entry names its slot
-    /// (single-reader invariant), CAS-claims unowned rings on sight
-    /// (so unregistered-consumer flows keep working), applies
-    /// pending rebalance handoffs from its own scan (single-writer
-    /// transfer), and - rate-limited - takes over rings whose owner
-    /// process died.
+    /// MPMC pop: any consumer takes any item, each by one compare-and-swap
+    /// of its ring's tail. A consumer takes from its own ring (its slot
+    /// modulo the rings) first, so consumers' swaps rarely meet; one call
+    /// in FOREIGN_EVERY looks at another ring first, and a pop whose own
+    /// rings are empty tries every other ring before it answers Empty.
     fn mpmc_pop(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, RingError> {
         let rings = self.mpmc.rings.load();
         self.mpmc_pop_in(&rings, consumer_id, out, &|_| true).map(|(n, _)| n)
@@ -3207,119 +3049,47 @@ impl AdaptiveRing {
         out: &mut [u8],
         accept: &impl Fn(u8) -> bool,
     ) -> Result<(usize, u8), RingError> {
-        let cursor_line = self.mpmc.consumer_cursors.get(consumer_id)
+        let cursor = self.mpmc.consumer_cursors.get(consumer_id)
             .ok_or(RingError::PayloadTooLarge)?;
-        let me = consumer_id as u16;
         let n = rings.len();
         if n == 0 {
             return Err(RingError::Empty);
         }
-        let start = cursor_line.0.load(Ordering::Relaxed) % n;
-        // First stuck ring (owned elsewhere, has items): the crash-
-        // takeover candidate when the whole scan comes up empty.
-        let mut stuck: Option<(usize, u16)> = None;
-        for i in 0..n {
-            let idx = (start + i) % n;
-            // An owner read happens once per ring per scan and is most of
-            // the events a run produces; tracing it moved the timing
-            // enough to stop the race reproducing, so it stays untraced.
-            // Taking a slot, releasing one, popping and transferring are
-            // what say whether two threads held one slot at once.
-            let (owner, pending) = self.directory.ring_owner(idx);
-            if owner == me {
-                if pending != OWNER_NONE
-                    && self.directory.apply_handoff(idx, me).is_some()
-                {
-                    continue; // handed off; not ours to drain anymore
-                }
-                #[cfg(debug_assertions)]
-                crate::ring_trace::note(
-                    crate::ring_trace::What::Popped,
-                    idx,
-                    consumer_id,
-                    owner as usize,
-                );
-                crate::spsc_ring::set_pop_ring(idx);
-                match rings[idx].try_pop_if(out, accept) {
-                    Ok(took) => {
-                        cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                        return Ok(took);
-                    }
-                    // Nothing here: the scan moves to the next ring.
-                    Err(RingError::Empty) => {}
-                    Err(e) => return Err(e),
-                }
-            } else if owner == OWNER_NONE {
-                if self.directory.try_claim_ring(idx, me) {
-                    #[cfg(debug_assertions)]
-                    crate::ring_trace::note(
-                        crate::ring_trace::What::ClaimedUnowned,
-                        idx,
-                        consumer_id,
-                        me as usize,
-                    );
-                    crate::spsc_ring::set_pop_ring(idx);
-                match rings[idx].try_pop_if(out, accept) {
-                        Ok(took) => {
-                            cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                            return Ok(took);
-                        }
-                        // Claimed and empty: kept, and the scan goes on.
-                        Err(RingError::Empty) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            } else if !self.directory.consumer_slot_claimed(owner as usize) {
-                // The owner gave its slot up, so the ring is claimable
-                // and the pid probe has nothing to decide. Asking the
-                // bitmap costs no syscall, so this does not wait behind
-                // the rate limit below, which is there for an owner
-                // whose slot is still held by a process that is gone. A
-                // consumer that drains to empty once and stops would
-                // otherwise never reach that limit, and whatever the
-                // departed owner still held stays unreachable.
-                if self.directory.try_takeover(idx, owner, me) {
-                    #[cfg(debug_assertions)]
-                    crate::ring_trace::note(
-                        crate::ring_trace::What::TookOver,
-                        idx,
-                        consumer_id,
-                        owner as usize,
-                    );
-                    crate::spsc_ring::set_pop_ring(idx);
-                    match rings[idx].try_pop_if(out, accept) {
-                        Ok(took) => {
-                            cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                            return Ok(took);
-                        }
-                        Err(RingError::Empty) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            } else if stuck.is_none() && rings[idx].approx_len() > 0 {
-                stuck = Some((idx, owner));
+        // Ring r is the own ring of the consumer whose slot is r modulo the
+        // consumer count, so a lone consumer owns every ring. The compares
+        // spare a dense slot numbering both divisions.
+        let consumers = self.directory.active_consumers().max(1);
+        let slot = if consumer_id < consumers { consumer_id } else { consumer_id % consumers };
+        let home = if slot < n { slot } else { slot % n };
+        let calls = cursor.calls.load(Ordering::Relaxed);
+        cursor.calls.store(calls.wrapping_add(1), Ordering::Relaxed);
+        // Every FOREIGN_EVERY-th call looks at one other ring first, in turn,
+        // so a ring whose own consumer is gone or slow is served while this
+        // consumer's own rings stay busy.
+        if n > 1 && calls % FOREIGN_EVERY == FOREIGN_EVERY - 1 {
+            let other = (home + 1 + (calls / FOREIGN_EVERY) % (n - 1)) % n;
+            match rings[other].try_claim_pop_if(out, accept) {
+                Ok(took) => return Ok(took),
+                Err(RingError::Empty) => {}
+                Err(e) => return Err(e),
             }
         }
-        // Crash takeover, rate-limited: the pid probe is a syscall,
-        // so only every 1024th empty scan per consumer attempts it.
-        if let Some((idx, owner)) = stuck {
-            let probes = cursor_line.1.fetch_add(1, Ordering::Relaxed);
-            if probes % 1024 == 1023 {
-                self.note_scan_empty_while_others_hold(consumer_id, n);
+        let mut own = home;
+        while own < n {
+            match rings[own].try_claim_pop_if(out, accept) {
+                Ok(took) => return Ok(took),
+                Err(RingError::Empty) => {}
+                Err(e) => return Err(e),
             }
-            if probes % 1024 == 1023 && self.directory.try_takeover(idx, owner, me) {
-                TAKEOVERS.fetch_add(1, Ordering::Relaxed);
-                crate::spsc_ring::set_pop_ring(idx);
-                match rings[idx].try_pop_if(out, accept) {
-                    Ok(took) => {
-                        cursor_line.0.store((idx + 1) % n, Ordering::Relaxed);
-                        return Ok(took);
-                    }
-                    // Taken over and empty after all: the scan ends with
-                    // the Empty the caller is told below.
-                    Err(RingError::Empty) => {}
-                    Err(e) => return Err(e),
-                }
+            own += consumers;
+        }
+        // The own rings are empty: every other ring, so Empty means every
+        // ring was empty when it was looked at.
+        for i in 1..n {
+            match rings[(home + i) % n].try_claim_pop_if(out, accept) {
+                Ok(took) => return Ok(took),
+                Err(RingError::Empty) => {}
+                Err(e) => return Err(e),
             }
         }
         Err(RingError::Empty)
@@ -3473,8 +3243,8 @@ impl AdaptiveRing {
 
     /// Whether `consumer_id` may drain a backing of `shape`.
     /// Single-reader backings (SPSC, MPSC) are walked by the designated
-    /// reader alone; the MPMC grid partitions per consumer and Vyukov
-    /// pops are CAS-safe for any consumer.
+    /// reader alone; MPMC lanes and Vyukov slots are claimed by
+    /// compare-and-swap, so any consumer may.
     fn may_walk_stale(&self, shape: RingShape, consumer_id: usize) -> bool {
         match shape {
             RingShape::Spsc | RingShape::Mpsc => {
@@ -3591,19 +3361,6 @@ pub fn last_pop_shape() -> Option<RingShape> {
             Some(RingShape::from_u8(v))
         }
     })
-}
-
-/// Rings taken from an owner whose consumer slot read released, counted
-/// for the whole process rather than per ring. A diagnostic: it answers
-/// whether the takeover path ran at all during a run, which is what a
-/// test chasing a two-reader window needs, and it is not a per-ring
-/// statistic anything should route on.
-static TAKEOVERS: AtomicU64 = AtomicU64::new(0);
-
-/// How many rings this process has taken over since it started. See
-/// `TAKEOVERS`.
-pub fn takeovers_observed() -> u64 {
-    TAKEOVERS.load(Ordering::Relaxed)
 }
 
 fn with_suffix(base: &std::path::Path, suffix: &str) -> std::path::PathBuf {
@@ -4088,12 +3845,12 @@ impl<'a> PinnedRing<'a> {
         let ring = self.mpmc_rings.get(producer_id)
             .ok_or(RingError::PayloadTooLarge)?;
         plain_fits(payload)?;
-        ring.try_push(payload)
+        ring.try_push_image(&slot_image(payload))
     }
 
-    /// MPMC pop for a specific consumer. Ownership is consulted live
-    /// from the shared directory (correctness under consumer joins /
-    /// leaves); the ring array is the pin-time capture.
+    /// MPMC pop for a specific consumer: any consumer takes any item, each
+    /// by one compare-and-swap of its ring's tail. The ring array is the
+    /// pin-time capture.
     pub fn mpmc_try_pop(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, RingError> {
         self.parent.mpmc_pop_in(&self.mpmc_rings, consumer_id, out, &|_| true).map(|(n, _)| n)
     }
@@ -4535,8 +4292,6 @@ impl AdaptiveRingSidecar {
     ///
     /// Per tick, on a stamped ring the sidecar additionally:
     /// - computes inversions/sec from the shared counter's delta,
-    /// - ticks the drainer-lease epoch so a dead merge drainer
-    ///   becomes preemptible after [`DRAINER_GRACE_EPOCHS`] scans,
     /// - applies the ordering policy's decision via
     ///   `set_ordering_mode` (counted in
     ///   [`ordering_flips`](Self::ordering_flips)).
@@ -4690,13 +4445,6 @@ impl AdaptiveRingSidecar {
                 }
 
                 if let Some(current_mode) = ring.ordering_mode() {
-                    // The mode is Some, so the ordering region exists and
-                    // the tick, which only fails for a ring without one,
-                    // cannot be refused here.
-                    if ring.tick_drainer_epoch().is_err() {
-                        ring.note_mode_refusal();
-                    }
-
                     let now_inversions = ring.inversions();
                     let elapsed = last_scan.elapsed().as_secs_f64().max(1e-9);
                     let rate = now_inversions
@@ -5701,6 +5449,70 @@ mod tests {
                    "morph_to(same shape) must not bump pin_generation");
     }
 
+    /// Two producers registered before any consumer keep the ring in its
+    /// first shape, SPSC, whose one core takes one producer: the other one
+    /// pushes its own MPSC ring, and every item arrives exactly once.
+    #[test]
+    fn producers_registered_before_any_consumer_lose_nothing() {
+        const PER: u64 = 20_000;
+        let ring = Arc::new(AdaptiveRing::create_anon(4, 4, 1024).unwrap());
+        let a = ring.register_producer().unwrap();
+        let b = ring.register_producer().unwrap();
+        assert_eq!(ring.current_shape(), RingShape::Spsc, "with no consumer the first shape stays");
+        let senders: Vec<_> = [(a, 0u64), (b, 1)]
+            .into_iter()
+            .map(|(id, base)| {
+                let ring = Arc::clone(&ring);
+                std::thread::spawn(move || {
+                    for i in 0..PER {
+                        let v = base * PER + i;
+                        loop {
+                            match ring.try_send(id, &v.to_le_bytes()) {
+                                Ok(()) => break,
+                                Err(RingError::Full) => std::hint::spin_loop(),
+                                Err(e) => panic!("send: {e:?}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        // Both producers push into the first shape before anyone reads.
+        while ring.approx_len() < 256 {
+            std::hint::spin_loop();
+        }
+        let c = ring.register_consumer().unwrap();
+        let mut seen = vec![false; (2 * PER) as usize];
+        let mut got = 0;
+        let mut out = [0u8; 64];
+        let mut since = std::time::Instant::now();
+        while got < 2 * PER {
+            match ring.try_recv(c, &mut out) {
+                Ok(n) => {
+                    // A plain item comes back at its slot's size, its value first.
+                    assert!(n >= 8, "an item of eight bytes came back as {n}");
+                    let v = u64::from_le_bytes(out[..8].try_into().unwrap());
+                    assert!(!seen[v as usize], "item {v} arrived twice");
+                    seen[v as usize] = true;
+                    got += 1;
+                    since = std::time::Instant::now();
+                }
+                Err(RingError::Empty) => {
+                    assert!(
+                        since.elapsed() < std::time::Duration::from_secs(10),
+                        "{got} of {} items arrived, then none for 10 s",
+                        2 * PER
+                    );
+                    std::hint::spin_loop();
+                }
+                Err(e) => panic!("recv: {e:?}"),
+            }
+        }
+        for s in senders {
+            s.join().unwrap();
+        }
+    }
+
     /// A single-reader shape serves consumer 0 and refuses every other
     /// slot, so the surviving consumer has to be consumer 0. Slot ids
     /// come from the directory's lowest-free-bit claim, so the consumer
@@ -6084,15 +5896,13 @@ mod tests {
             "every item sent while consumers came and went arrives exactly \
              once: {} sent, {} delivered, {} of them distinct; written twice \
              (number, attempt, attempt) {:?}; delivered twice (number, \
-             attempt, consumer, consumer, shape, shape) {:?}; missing {:?}; rings taken \
-             over from a released owner, this process: {}",
+             attempt, consumer, consumer, shape, shape) {:?}; missing {:?}",
             sent,
             seen.len(),
             numbers.len(),
             written_twice,
             delivered_twice,
             missing,
-            takeovers_observed(),
         );
     }
 
@@ -7046,8 +6856,10 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 2);
     }
 
+    /// Every consumer merges: consumers taking turns are none of them
+    /// refused, and each pop takes the lowest stamp left.
     #[test]
-    fn multi_consumer_merge_enforces_single_drainer() {
+    fn multi_consumer_merge_lets_any_consumer_drain_in_stamp_order() {
         let ring = stamped_anon(2, 2, StampKind::SharedCounter);
         ring.morph_to(RingShape::Mpmc).unwrap();
         ring.set_ordering_mode(OrderingMode::MergeByStamp).unwrap();
@@ -7056,21 +6868,134 @@ mod tests {
             ring.try_send((i % 2) as usize, &i.to_le_bytes()).unwrap();
         }
 
-        // Consumer 0 pops first and thereby auto-acquires the lease.
         let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
-        ring.try_recv(0, &mut out).unwrap();
-        // Consumer 1 is locked out while consumer 0 holds the lease.
-        assert!(matches!(ring.try_recv(1, &mut out).unwrap_err(),
-                         RingError::NotDrainer));
-        // Voluntary release hands the drain over.
-        assert!(ring.release_drainer(0).unwrap());
-        let n = ring.try_recv(1, &mut out).unwrap();
-        assert_eq!(n, STAMPED_PAYLOAD_BYTES);
-        assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 1,
-                   "the new drainer continues in global stamp order");
-        // And consumer 0 is now locked out in turn.
-        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(),
-                         RingError::NotDrainer));
+        for (consumer, want) in [(0, 0u64), (1, 1), (0, 2), (1, 3)] {
+            let n = ring.try_recv(consumer, &mut out).unwrap();
+            assert_eq!(n, STAMPED_PAYLOAD_BYTES);
+            assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), want,
+                       "consumer {consumer} takes the lowest stamp left");
+        }
+        assert!(matches!(ring.try_recv(0, &mut out).unwrap_err(), RingError::Empty));
+    }
+
+    /// Consumers popping a small MPMC ring at once take every item exactly
+    /// once and whole, while producers refill slots that consumers who lost
+    /// a claim can still be copying. An item is known by the id repeated
+    /// through its payload.
+    #[test]
+    fn concurrent_consumers_take_each_item_once_and_whole() {
+        use std::sync::atomic::AtomicBool;
+        const PRODUCERS: usize = 2;
+        const CONSUMERS: usize = 4;
+        const PER_PRODUCER: u64 = 20_000;
+        const WORDS: usize = PLAIN_ITEM_BYTES / 8;
+        let total = PRODUCERS as u64 * PER_PRODUCER;
+        let ring = AdaptiveRing::create_anon(PRODUCERS, CONSUMERS, 16).unwrap();
+        let producers: Vec<usize> = (0..PRODUCERS).map(|_| ring.register_producer().unwrap()).collect();
+        let consumers: Vec<usize> = (0..CONSUMERS).map(|_| ring.register_consumer().unwrap()).collect();
+        ring.morph_to(RingShape::Mpmc).unwrap();
+        let taken: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
+        let received = AtomicU64::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        std::thread::scope(|s| {
+            for (index, &producer) in producers.iter().enumerate() {
+                let ring = &ring;
+                s.spawn(move || {
+                    let mut payload = [0u8; WORDS * 8];
+                    for i in 0..PER_PRODUCER {
+                        let id = index as u64 * PER_PRODUCER + i;
+                        for word in payload.as_chunks_mut::<8>().0 {
+                            *word = id.to_le_bytes();
+                        }
+                        while ring.try_send(producer, &payload).is_err() {
+                            assert!(std::time::Instant::now() < deadline, "producer {index} could not send item {id}");
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+            }
+            for &consumer in &consumers {
+                let (ring, taken, received) = (&ring, &taken, &received);
+                s.spawn(move || {
+                    let mut out = [0u8; SPSC_PAYLOAD_BYTES];
+                    while received.load(Ordering::Acquire) < total {
+                        assert!(std::time::Instant::now() < deadline, "consumers stopped short of {total} items");
+                        if ring.try_recv(consumer, &mut out).is_ok() {
+                            let id = u64::from_le_bytes(out[..8].try_into().unwrap());
+                            for word in out[..WORDS * 8].as_chunks::<8>().0 {
+                                assert_eq!(u64::from_le_bytes(*word), id, "item {id} came apart");
+                            }
+                            assert!(!taken[id as usize].swap(true, Ordering::AcqRel), "item {id} taken twice");
+                            received.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(taken.iter().all(|t| t.load(Ordering::Acquire)), "every item taken");
+    }
+
+    /// A consumer that stops popping and never unregisters holds nothing up:
+    /// the item on its own ring goes to the next pop of a consumer still
+    /// popping.
+    #[test]
+    fn a_stopped_consumers_ring_is_served_by_the_others() {
+        let ring = AdaptiveRing::create_anon(2, 2, 64).unwrap();
+        let _first_producer = ring.register_producer().unwrap();
+        let second_producer = ring.register_producer().unwrap();
+        let popping = ring.register_consumer().unwrap();
+        let _stopped = ring.register_consumer().unwrap();
+        ring.morph_to(RingShape::Mpmc).unwrap();
+        ring.try_send(second_producer, &7u64.to_le_bytes()).unwrap();
+        let mut out = [0u8; SPSC_PAYLOAD_BYTES];
+        ring.try_recv(popping, &mut out).expect("the first pop takes the item on the stopped consumer's ring");
+        assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 7);
+    }
+
+    /// Consumers merging at once take every item exactly once, each item
+    /// known by the id it carries rather than by a slot a ring reuses.
+    #[test]
+    fn concurrent_merging_consumers_take_each_item_once() {
+        use std::sync::atomic::AtomicBool;
+        const PRODUCERS: usize = 2;
+        const CONSUMERS: usize = 3;
+        const PER_PRODUCER: u64 = 2_000;
+        let total = PRODUCERS as u64 * PER_PRODUCER;
+        let ring = stamped_anon(PRODUCERS, CONSUMERS, StampKind::SharedCounter);
+        ring.morph_to(RingShape::Mpmc).unwrap();
+        ring.set_ordering_mode(OrderingMode::MergeByStamp).unwrap();
+        let taken: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
+        let received = AtomicU64::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        std::thread::scope(|s| {
+            for p in 0..PRODUCERS {
+                let ring = &ring;
+                s.spawn(move || {
+                    for i in 0..PER_PRODUCER {
+                        let id = p as u64 * PER_PRODUCER + i;
+                        while ring.try_send(p, &id.to_le_bytes()).is_err() {
+                            assert!(std::time::Instant::now() < deadline, "producer {p} could not send item {id}");
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+            }
+            for c in 0..CONSUMERS {
+                let (ring, taken, received) = (&ring, &taken, &received);
+                s.spawn(move || {
+                    let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
+                    while received.load(Ordering::Acquire) < total {
+                        assert!(std::time::Instant::now() < deadline, "consumers stopped short of {total} items");
+                        if ring.try_recv(c, &mut out).is_ok() {
+                            let id = u64::from_le_bytes(out[..8].try_into().unwrap());
+                            assert!(!taken[id as usize].swap(true, Ordering::AcqRel), "item {id} taken twice");
+                            received.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(taken.iter().all(|t| t.load(Ordering::Acquire)), "every item taken");
     }
 
     #[test]

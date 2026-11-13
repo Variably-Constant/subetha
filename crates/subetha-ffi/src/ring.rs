@@ -153,7 +153,7 @@ pub const SUBETHA_STAMPS_MONOTONIC: u32 = 4;
 /// the inversion counter.
 pub const SUBETHA_ORDERING_UNORDERED: u32 = 0;
 /// Ordering mode: a k-way merge by stamp over the ring heads, global FIFO
-/// within the stamp source's skew window, under a single drainer.
+/// within the stamp source's skew window; any consumer may pop.
 pub const SUBETHA_ORDERING_MERGE_BY_STAMP: u32 = 1;
 /// Ordering mode: the merge plus the per-producer watermark gate, exact
 /// global FIFO at the cost of waiting on the slowest producer.
@@ -1624,8 +1624,7 @@ pub unsafe extern "C" fn subetha_ring_pop_wait(
 /// Pop on a stamped ring, also yielding the item's stamp into `out_stamp`,
 /// so a consumer can check the order it paid for instead of trusting it.
 /// Otherwise `subetha_ring_try_pop`. `SUBETHA_E_RING_NOT_STAMPED` on a ring
-/// built without stamps; under a merge mode `SUBETHA_E_RING_NOT_DRAINER`
-/// while another consumer holds the drainer lease.
+/// built without stamps.
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes; `out_len` and `out_stamp` are
