@@ -189,15 +189,12 @@ const LOSS_WINDOW: usize = 1024;
 /// so a cold-start cluster cannot read as catastrophic loss and slam FEC to max.
 const LOSS_WINDOW_MIN_FILL: usize = 256;
 
-/// Derive a per-connection id from the invariant TSC, the wall clock, the pid
-/// and the local port, so two processes starting in the same instant draw
-/// different ids.
-///
-/// The wall clock alone is not enough: its granularity is coarse enough that
-/// 1000 draws in a loop yield 484 distinct values on a Windows host, and two
-/// peers that also share a port then collide. A production server facing
-/// untrusted peers would draw this from a CSPRNG.
-fn derive_conn_id(local_port: u16) -> u64 {
+/// A per-connection id from the stamp (the invariant TSC, or the monotonic
+/// clock where there is none), the wall clock, the pid, the local port and a
+/// per-process draw count. Two draws in one process differ even when both
+/// clocks return the same reading. A production server facing untrusted
+/// peers would draw this from a CSPRNG.
+pub(crate) fn derive_conn_id(local_port: u16) -> u64 {
     let kind = if crate::ordering::has_invariant_tsc() {
         crate::ordering::StampKind::Tsc
     } else {
@@ -208,10 +205,21 @@ fn derive_conn_id(local_port: u16) -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let mut x = tsc
+    static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let draw = DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    mix_conn_id(tsc, nanos, std::process::id(), local_port, draw)
+}
+
+/// The id [`derive_conn_id`] gives one draw's readings: the stamp, the wall
+/// clock's nanoseconds, the pid, the local port and the draw count, mixed by
+/// the splitmix64 finalizer. Readings that match give different ids for
+/// different draw counts.
+fn mix_conn_id(stamp: u64, nanos: u64, pid: u32, local_port: u16, draw: u64) -> u64 {
+    let mut x = (stamp
         ^ nanos.rotate_left(32)
-        ^ ((std::process::id() as u64) << 16)
-        ^ ((local_port as u64) << 48);
+        ^ ((pid as u64) << 16)
+        ^ ((local_port as u64) << 48))
+        .wrapping_add(draw.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
@@ -3925,14 +3933,24 @@ mod tests {
         }
     }
 
-    /// Connection ids drawn back to back must differ. Derived from the wall
-    /// clock alone they did not: 1000 draws yielded 484 distinct values on a
-    /// Windows host, so two peers sharing a port collided.
+    /// Connection ids drawn back to back on one port differ, so two peers
+    /// sharing a port never collide, however coarse this host's clocks are.
     #[test]
     fn connection_ids_drawn_in_a_tight_loop_are_distinct() {
         let ids: std::collections::BTreeSet<u64> =
             (0..1000).map(|_| derive_conn_id(40_000)).collect();
         assert_eq!(ids.len(), 1000, "only {} distinct ids in 1000 draws", ids.len());
+    }
+
+    /// Draws whose clock readings all match, as on a virtual machine whose
+    /// clocks return one reading to back-to-back calls, still give distinct
+    /// ids: the draw count alone separates them.
+    #[test]
+    fn draws_with_matching_clock_readings_give_distinct_ids() {
+        let ids: std::collections::BTreeSet<u64> = (0..100_000u64)
+            .map(|draw| mix_conn_id(0x1234_5678_9abc, 1_700_000_000_000_000_000, 4242, 40_000, draw))
+            .collect();
+        assert_eq!(ids.len(), 100_000, "only {} distinct ids in 100000 draws", ids.len());
     }
 
     /// Three peers sending sparsely - one small item every 300ms, the shape a

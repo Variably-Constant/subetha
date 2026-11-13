@@ -972,6 +972,12 @@ and earlier list their changes by kind alone.
   before it frees their buffers, and the socket's port is free once the
   drop returns. A send that finds the submission queue full gives its
   buffer back for the next send.
+- Two Sens-O-Matic connections opened back to back in one process could
+  draw the same connection id on a host whose clocks return one reading to
+  back-to-back calls, such as a virtual machine without an invariant TSC.
+  Two peers sharing a port then collided. Each draw now also mixes a
+  per-process draw count, so ids drawn in one process differ, and the
+  stream multiplexer draws its ids the same way.
 - `FrameRegion::write_block` and `read_block_into` wrote and read outside
   the region, from safe code, when given a block index past it.
   `write_block` now refuses an index past the region or a payload longer
