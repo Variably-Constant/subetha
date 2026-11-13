@@ -2900,10 +2900,13 @@ mod tests {
         push_back(&c, 1).unwrap();
         assert!(matches!(push_back(&c, 2), Err(LinkedListError::Region(RegionError::Full))), "the child lives");
         assert_eq!(crate::exit_watch::told(child_holder), Some(false), "the refused push watched the newly registered child");
+        // A watch marks its holder told before it steps the exit count a push
+        // reads, so the wait holds for both.
+        let before = crate::exit_watch::exits();
         child.kill().unwrap();
         child.wait().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while crate::exit_watch::told(child_holder) != Some(true) {
+        while crate::exit_watch::told(child_holder) != Some(true) || crate::exit_watch::exits() == before {
             assert!(std::time::Instant::now() < deadline, "the child's exit was told");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
