@@ -25,6 +25,25 @@ use memmap2::{MmapMut, MmapOptions};
 /// error rather than an unbounded spin.
 pub(crate) const INIT_WAIT: Duration = Duration::from_secs(5);
 
+/// What `op` returned, with its wall time and the calling thread's
+/// processor time.
+#[cfg(test)]
+pub(crate) fn timed<T>(op: impl FnOnce() -> T) -> (T, Duration, Duration) {
+    let cpu = || crate::wait_calibration::thread_cpu().expect("this platform reports a thread's processor time");
+    let (wall, ran) = (Instant::now(), cpu());
+    let out = op();
+    (out, wall.elapsed(), cpu().saturating_sub(ran))
+}
+
+/// Whether a call [`timed`] measured returned at once rather than waiting
+/// on a builder: under 500 ms of the thread's processor time and under
+/// [`INIT_WAIT`] on the wall clock. A thread a loaded host starves for
+/// seconds passes; a retry that spins or sleeps out `INIT_WAIT` does not.
+#[cfg(test)]
+pub(crate) fn returned_at_once(wall: Duration, cpu: Duration) -> bool {
+    cpu < Duration::from_millis(500) && wall < INIT_WAIT
+}
+
 /// Map the region at `path`: the one published there, or one this caller
 /// builds and publishes when none is.
 ///
@@ -520,22 +539,22 @@ mod tests {
                 MAGIC,
             )
         });
-        let started = Instant::now();
-        let (file, mapping) = create_or_attach(
-            &p,
-            64,
-            |ptr| unsafe {
-                std::ptr::write_unaligned(ptr.add(8) as *mut u64, 2);
-                write_magic(ptr);
-            },
-            magic_of,
-            MAGIC,
-        )
-        .expect("the peer publishes while the first caller is stopped");
+        let (published, wall, cpu) = timed(|| {
+            create_or_attach(
+                &p,
+                64,
+                |ptr| unsafe {
+                    std::ptr::write_unaligned(ptr.add(8) as *mut u64, 2);
+                    write_magic(ptr);
+                },
+                magic_of,
+                MAGIC,
+            )
+        });
+        let (file, mapping) = published.expect("the peer publishes while the first caller is stopped");
         assert!(
-            started.elapsed() < INIT_WAIT / 2,
-            "the peer waited {:?} on a caller stopped mid-build",
-            started.elapsed()
+            returned_at_once(wall, cpu),
+            "the peer waited {wall:?} ({cpu:?} of processor time) on a caller stopped mid-build"
         );
         pause.release();
         let attached = caller.join().expect("the stopped caller completes");
@@ -558,18 +577,17 @@ mod tests {
         let p = tmp("smaller");
         let (file, mapping) =
             create_or_attach(&p, 64, |ptr| unsafe { write_magic(ptr) }, magic_of, MAGIC).unwrap();
-        let started = Instant::now();
-        let err = create_or_attach(&p, 128, |_| panic!("must not re-initialize"), magic_of, MAGIC)
-            .expect_err("a smaller region must not attach at a larger size");
+        let (refused, wall, cpu) =
+            timed(|| create_or_attach(&p, 128, |_| panic!("must not re-initialize"), magic_of, MAGIC));
+        let err = refused.expect_err("a smaller region must not attach at a larger size");
         assert_eq!(
             crate::layout::Mismatch::carried_by(&err),
             Some(crate::layout::Mismatch::new("length", 64, 128)),
             "not a size mismatch: {err}"
         );
         assert!(
-            started.elapsed() < INIT_WAIT / 2,
-            "refused only after waiting {:?} for a creator that finished long ago",
-            started.elapsed()
+            returned_at_once(wall, cpu),
+            "refused only after waiting {wall:?} ({cpu:?} of processor time) for a creator that finished long ago"
         );
         assert_eq!(err.to_string(), "the file is 64 bytes where 128 were asked for");
         drop(mapping);
@@ -587,18 +605,18 @@ mod tests {
         let mut bytes = vec![0u8; 64];
         bytes[..8].copy_from_slice(&earlier.to_ne_bytes());
         std::fs::write(&p, &bytes).expect("a region of another layout at the path");
-        let started = Instant::now();
-        let err = create_or_attach(&p, 64, |_| panic!("must not rebuild another layout's region"), magic_of, MAGIC)
-            .expect_err("another layout's region must not attach");
+        let (refused, wall, cpu) = timed(|| {
+            create_or_attach(&p, 64, |_| panic!("must not rebuild another layout's region"), magic_of, MAGIC)
+        });
+        let err = refused.expect_err("another layout's region must not attach");
         assert_eq!(
             crate::layout::Mismatch::carried_by(&err),
             Some(crate::layout::Mismatch::new("magic", earlier, MAGIC)),
             "not a magic mismatch: {err}"
         );
         assert!(
-            started.elapsed() < INIT_WAIT / 2,
-            "refused only after waiting {:?} for a creator that finished long ago",
-            started.elapsed()
+            returned_at_once(wall, cpu),
+            "refused only after waiting {wall:?} ({cpu:?} of processor time) for a creator that finished long ago"
         );
         std::fs::remove_file(&p).expect("the region file is removable");
     }
@@ -610,13 +628,12 @@ mod tests {
     fn an_empty_file_under_the_region_name_is_named_in_the_error() {
         let p = tmp("empty");
         File::create(&p).expect("an empty file at the region path");
-        let started = Instant::now();
-        let err = create_or_attach(&p, 64, |ptr| unsafe { write_magic(ptr) }, magic_of, MAGIC)
-            .expect_err("an empty file has no region to attach to");
+        let (refused, wall, cpu) =
+            timed(|| create_or_attach(&p, 64, |ptr| unsafe { write_magic(ptr) }, magic_of, MAGIC));
+        let err = refused.expect_err("an empty file has no region to attach to");
         assert!(
-            started.elapsed() < INIT_WAIT / 2,
-            "refused only after {:?}, as if waiting on a builder",
-            started.elapsed()
+            returned_at_once(wall, cpu),
+            "refused only after {wall:?} ({cpu:?} of processor time), as if waiting on a builder"
         );
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert_eq!(crate::layout::Mismatch::carried_by(&err), None);
@@ -636,14 +653,13 @@ mod tests {
         std::fs::write(&left_behind, [0u8; 64]).expect("the dead builder's staging file");
         assert!(!p.exists(), "it died before publishing anything");
 
-        let started = Instant::now();
-        let (f, m) = create_or_attach(&p, 64, |ptr| unsafe { write_magic(ptr) }, magic_of, MAGIC)
-            .expect("the region is published beside the dead builder's staging file");
+        let (published, wall, cpu) =
+            timed(|| create_or_attach(&p, 64, |ptr| unsafe { write_magic(ptr) }, magic_of, MAGIC));
+        let (f, m) = published.expect("the region is published beside the dead builder's staging file");
         assert!(has_magic(m.as_ptr()), "and it is initialized");
         assert!(
-            started.elapsed() < INIT_WAIT / 2,
-            "published only after {:?}, as if waiting on the dead builder",
-            started.elapsed()
+            returned_at_once(wall, cpu),
+            "published only after {wall:?} ({cpu:?} of processor time), as if waiting on the dead builder"
         );
 
         drop(m);

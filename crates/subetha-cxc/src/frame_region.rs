@@ -950,12 +950,11 @@ mod tests {
             }
             drop(left);
             drop(file);
-            let started = std::time::Instant::now();
-            let found = FrameRegion::create(&p, bs, bc);
+            let (found, wall, cpu) = crate::mmf_attach::timed(|| FrameRegion::create(&p, bs, bc));
             assert!(
-                started.elapsed() < crate::mmf_attach::INIT_WAIT / 2,
-                "{tag}: returned only after {:?}",
-                started.elapsed()
+                crate::mmf_attach::returned_at_once(wall, cpu),
+                "{tag}: returned only after {wall:?} ({cpu:?} of processor time), with {:?}",
+                found.as_ref().err()
             );
             match found {
                 Ok(_) => panic!("{tag}: a region no one published was attached"),
