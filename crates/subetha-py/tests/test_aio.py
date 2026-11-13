@@ -115,10 +115,9 @@ def test_polling_a_quiet_link_answers_empty(scratch):
 
 
 def test_waiting_on_a_notifier_leaves_the_loop_running(scratch):
-    """The signal arrives and the loop kept ticking while it was awaited.
-
-    Counting the ticks is the point: a wait that blocked the loop would
-    return the same answer with none of them.
+    """The signal arrives, and it is sent only after the loop has ticked
+    three times while the wait was awaited, so a wait that blocked the loop
+    never sees it and answers False after its timeout.
     """
     notifiers = subetha.NotifierSet(scratch("notify"))
     waiter = notifiers.attach()
@@ -132,19 +131,20 @@ def test_waiting_on_a_notifier_leaves_the_loop_running(scratch):
                 await asyncio.sleep(0.01)
                 ticks += 1
 
-        async def signal_shortly():
-            await asyncio.sleep(0.1)
+        async def signal_after_three_ticks():
+            while ticks < 3:
+                await asyncio.sleep(0.01)
             notifiers.signal()
 
         ticker = asyncio.create_task(tick())
-        sender = asyncio.create_task(signal_shortly())
+        sender = asyncio.create_task(signal_after_three_ticks())
         arrived = await aio.wait(waiter, timeout=10)
         await sender
         ticker.cancel()
         return arrived, ticks
 
     arrived, ticks = asyncio.run(main())
-    assert arrived is True
+    assert arrived is True, "the signal sent after three ticks of the loop never arrived"
     assert ticks >= 3, "the loop must have run other work while waiting"
 
 
