@@ -1621,7 +1621,7 @@ fn frame_region_direct(c: &mut Criterion) {
     c.bench_function("frame region alloc+write+read+free, direct Rust", |b| {
         b.iter(|| {
             let block = region.alloc().expect("a block in an empty region");
-            region.write_block(black_box(block), black_box(&PAYLOAD));
+            black_box(region.write_block(black_box(block), black_box(&PAYLOAD)));
             region.read_block(black_box(block), PAYLOAD.len(), &mut out);
             region.free(block);
             black_box(&out);

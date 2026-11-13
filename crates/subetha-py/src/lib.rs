@@ -6056,7 +6056,10 @@ impl FrameRegion {
         }
         match self.inner.alloc() {
             Some(index) => {
-                self.inner.write_block(index, payload);
+                if !self.inner.write_block(index, payload) {
+                    self.inner.free(index);
+                    return Err(PyValueError::new_err("the payload is longer than a block"));
+                }
                 Ok(Some(index))
             }
             None => Ok(None),
@@ -6067,15 +6070,21 @@ impl FrameRegion {
     ///
     /// A payload longer than `block_size` is a `ValueError` rather than a
     /// truncated write, so a caller cannot lose the tail of a frame
-    /// without being told. A shorter one leaves the rest of the block as
-    /// it was, so a reader has to know how much of the block is its own.
+    /// without being told, and a block past the region is an `IndexError`
+    /// with nothing written. A shorter payload leaves the rest of the block
+    /// as it was, so a reader has to know how much of the block is its own.
     fn write_block(&self, index: u32, payload: &[u8]) -> PyResult<()> {
         if payload.len() > self.inner.block_size() {
             return Err(PyValueError::new_err(
                 "the payload is longer than a block",
             ));
         }
-        self.inner.write_block(index, payload);
+        if !self.inner.write_block(index, payload) {
+            return Err(PyIndexError::new_err(format!(
+                "block {index} is past the {} the region carries",
+                self.inner.block_count()
+            )));
+        }
         Ok(())
     }
 

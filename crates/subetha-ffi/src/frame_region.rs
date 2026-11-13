@@ -262,7 +262,9 @@ pub unsafe extern "C" fn subetha_frame_region_write(handle: subetha_handle, bloc
             Ok(d) => d,
             Err(code) => return code,
         };
-        r.region.write_block(block, data);
+        if !r.region.write_block(block, data) {
+            return fail(SUBETHA_E_OUT_OF_BOUNDS, format!("block {block} refused a {len}-byte write"));
+        }
         SUBETHA_OK
     })
 }
@@ -377,7 +379,7 @@ mod tests {
         assert_eq!(stats.block_count, 4);
         assert_eq!(stats.file_size, frame_region_file_size(64, 4) as u64);
         let first = object.region.alloc().expect("a block");
-        object.region.write_block(first, b"a frame");
+        assert!(object.region.write_block(first, b"a frame"));
         let mut out = [0u8; 7];
         assert_eq!(object.region.read_block(first, 7, &mut out), 7);
         assert_eq!(&out, b"a frame");

@@ -949,7 +949,10 @@ mod tests {
         /// send that fails gives the block back.
         fn send(&self, frame: &[u8]) -> Result<(), String> {
             let block = self.region.alloc().ok_or("no region block was free")?;
-            self.region.write_block(block, frame);
+            if !self.region.write_block(block, frame) {
+                self.region.free(block);
+                return Err(format!("a {}-byte frame does not fit a {}-byte block", frame.len(), self.region.block_size()));
+            }
             let len = u32::try_from(frame.len()).expect("a frame fits a block");
             let mut descriptor = [0u8; 8];
             descriptor[..4].copy_from_slice(&len.to_le_bytes());
@@ -972,8 +975,11 @@ mod tests {
             let len = u32::from_le_bytes(slot[..4].try_into().expect("4 bytes")) as usize;
             let block = u32::from_le_bytes(slot[4..8].try_into().expect("4 bytes"));
             out.clear();
-            self.region.read_block_into(block, len, out);
+            let read = self.region.read_block_into(block, len, out);
             self.region.free(block);
+            if read != len {
+                return Err(format!("the descriptor named {len} bytes of block {block}, and {read} were read"));
+            }
             Ok(())
         }
     }

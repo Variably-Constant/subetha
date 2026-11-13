@@ -601,16 +601,20 @@ impl FrameRegion {
         }
     }
 
-    /// Copy `payload` into block `idx`. Caller guarantees
-    /// `payload.len() <= block_size`.
-    pub fn write_block(&self, idx: u32, payload: &[u8]) {
-        debug_assert!((idx as usize) < self.block_count, "a write to block {idx} of {}", self.block_count);
-        debug_assert!(payload.len() <= self.block_size);
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                payload.as_ptr(), self.block_ptr(idx), payload.len(),
-            );
+    /// Copy `payload` into block `idx`: whether it did. Refused, with
+    /// nothing written, when `idx` is past the region or `payload` is longer
+    /// than a block.
+    #[must_use]
+    pub fn write_block(&self, idx: u32, payload: &[u8]) -> bool {
+        if idx as usize >= self.block_count || payload.len() > self.block_size {
+            return false;
         }
+        // SAFETY: the index is inside the region and the payload inside the
+        // block.
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), self.block_ptr(idx), payload.len());
+        }
+        true
     }
 
     /// Copy `len` bytes out of block `idx` into `out`, for a caller that
@@ -628,20 +632,24 @@ impl FrameRegion {
         n
     }
 
-    /// Copy `len` bytes out of block `idx` into `out` (appended).
-    pub fn read_block_into(&self, idx: u32, len: usize, out: &mut Vec<u8>) {
-        debug_assert!((idx as usize) < self.block_count, "a read of block {idx} of {}", self.block_count);
-        debug_assert!(len <= self.block_size);
-        out.reserve(len);
+    /// Append `len` bytes out of block `idx` to `out`, `len` clamped to the
+    /// block: what it appended, and 0, with nothing appended, when `idx` is
+    /// past the region.
+    #[must_use]
+    pub fn read_block_into(&self, idx: u32, len: usize, out: &mut Vec<u8>) -> usize {
+        if idx as usize >= self.block_count {
+            return 0;
+        }
+        let n = len.min(self.block_size);
+        out.reserve(n);
+        // SAFETY: the index is inside the region and `n` inside the block, and
+        // the reserve leaves room for `n` bytes past the vector's length.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.block_ptr(idx),
-                out.spare_capacity_mut().as_mut_ptr() as *mut u8,
-                len,
-            );
-            let new_len = out.len() + len;
+            std::ptr::copy_nonoverlapping(self.block_ptr(idx), out.spare_capacity_mut().as_mut_ptr() as *mut u8, n);
+            let new_len = out.len() + n;
             out.set_len(new_len);
         }
+        n
     }
 
     /// Allocate a block for an offset frame: its index and the tag the
@@ -677,7 +685,8 @@ impl FrameRegion {
         if held & 1 == 0 || self.tag(idx).load(Ordering::Acquire) != held {
             return Err(not_a_frame("the block does not carry the descriptor's allocation tag"));
         }
-        self.read_block_into(idx, len, out);
+        let read = self.read_block_into(idx, len, out);
+        debug_assert_eq!(read, len, "a checked index and length read whole");
         self.free_tagged(idx, held);
         Ok(())
     }
@@ -701,9 +710,9 @@ mod tests {
         let r = FrameRegion::create_anon(256, 8).unwrap();
         let idx = r.alloc().unwrap();
         let payload = vec![0xABu8; 200];
-        r.write_block(idx, &payload);
+        assert!(r.write_block(idx, &payload));
         let mut out = Vec::new();
-        r.read_block_into(idx, 200, &mut out);
+        assert_eq!(r.read_block_into(idx, 200, &mut out), 200);
         assert_eq!(out, payload);
         r.free(idx);
         // Freed block is reused by the next alloc.
@@ -711,12 +720,30 @@ mod tests {
         assert_eq!(idx2, idx, "freed block returns to the stack");
     }
 
+    /// A write to a block past the region, or of a payload longer than a
+    /// block, is refused with nothing written; a read of a block past the
+    /// region appends nothing, and one longer than a block reads the block.
+    #[test]
+    fn a_block_past_the_region_or_a_payload_past_the_block_is_refused() {
+        let r = FrameRegion::create_anon(16, 4).unwrap();
+        let idx = r.alloc().unwrap();
+        assert!(r.write_block(idx, &[7u8; 16]));
+        assert!(!r.write_block(4, &[1u8; 16]), "a block past the region is refused");
+        assert!(!r.write_block(u32::MAX, &[1u8; 1]), "a block far past the region is refused");
+        assert!(!r.write_block(idx, &[2u8; 17]), "a payload past the block is refused");
+        let mut out = Vec::new();
+        assert_eq!(r.read_block_into(4, 16, &mut out), 0, "a block past the region reads nothing");
+        assert!(out.is_empty());
+        assert_eq!(r.read_block_into(idx, 64, &mut out), 16, "a length past the block reads the block");
+        assert_eq!(out, [7u8; 16], "the refused writes left the block as it was");
+    }
+
     #[test]
     fn a_tagged_take_reads_and_frees_only_the_block_its_tag_holds() {
         let r = FrameRegion::create_anon(64, 4).unwrap();
         let (idx, held) = r.alloc_tagged().unwrap();
         assert_eq!(held & 1, 1, "a held block's tag is odd");
-        r.write_block(idx, b"a frame's payload");
+        assert!(r.write_block(idx, b"a frame's payload"));
         let mut out = Vec::new();
         assert!(r.take_tagged(idx, held + 1, 17, &mut out).is_err(), "an even tag is refused");
         assert!(r.take_tagged(idx, held + 2, 17, &mut out).is_err(), "another tag is refused");
@@ -841,9 +868,9 @@ mod tests {
         let b = FrameRegion::open_from_shm(
             ShmFile::create_or_open_named(&name, size).unwrap(), bs, bc).unwrap();
         let idx = a.alloc().unwrap();
-        a.write_block(idx, b"shared across handles");
+        assert!(a.write_block(idx, b"shared across handles"));
         let mut out = Vec::new();
-        b.read_block_into(idx, 21, &mut out);
+        assert_eq!(b.read_block_into(idx, 21, &mut out), 21);
         assert_eq!(out, b"shared across handles");
     }
 

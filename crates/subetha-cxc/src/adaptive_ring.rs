@@ -2592,7 +2592,12 @@ impl AdaptiveRing {
                 return Err(RingError::PayloadTooLarge);
             }
             let (idx, held) = region.alloc_tagged().ok_or(RingError::Full)?;
-            region.write_block(idx, payload);
+            // Refused only for an index past the region or a payload past the
+            // block, both ruled out above; the block goes back either way.
+            if !region.write_block(idx, payload) {
+                region.free_tagged(idx, held);
+                return Err(RingError::PayloadTooLarge);
+            }
             // [class:u8][len:u32][block_idx:u32][region instance:u64][allocation tag:u64]
             let mut buf = [0u8; 25];
             buf[0] = FrameClass::Offset as u8;
@@ -6208,7 +6213,7 @@ mod tests {
         // A block another frame holds.
         let region = ring.frame_region();
         let (idx, held) = region.alloc_tagged().unwrap();
-        region.write_block(idx, b"another frame's");
+        assert!(region.write_block(idx, b"another frame's"));
         let descriptor = |instance: u64, tag: u64| {
             let mut slot = [0u8; 25];
             slot[0] = FrameClass::Offset as u8;

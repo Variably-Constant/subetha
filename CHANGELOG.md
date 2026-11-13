@@ -963,6 +963,22 @@ and earlier list their changes by kind alone.
   macOS, FreeBSD, and Linux on the architectures above) warns on stderr and
   uses plain UDP, as the setting is documented to. It was ignored without a
   word.
+- A datagram socket on Linux's io_uring backend could corrupt the process's
+  heap when dropped while datagrams were still arriving. It freed its
+  receive buffers while the kernel could still complete a queued receive
+  into one, since closing a ring cancels its operations only later, so a
+  datagram landed in memory that had been handed out again. A drop now
+  cancels every queued receive and send and waits for each to finish
+  before it frees their buffers, and the socket's port is free once the
+  drop returns. A send that finds the submission queue full gives its
+  buffer back for the next send.
+- `FrameRegion::write_block` and `read_block_into` wrote and read outside
+  the region, from safe code, when given a block index past it.
+  `write_block` now refuses an index past the region or a payload longer
+  than a block, writing nothing, and returns whether it wrote;
+  `read_block_into` appends nothing for an index past the region, clamps
+  the length to the block as `read_block` does, and returns what it
+  appended. Both are `#[must_use]`.
 - `BlockingAdaptiveRing::send_frame_blocking` waits when every block of the
   frame region is in flight while the lane has room, and returns `Timeout`
   when its timeout passes. It waited only for lane room, so such a send
@@ -1260,6 +1276,8 @@ and earlier list their changes by kind alone.
 
 #### Fixed
 
+- `FrameRegion.write_block` raises `IndexError` for a block past the
+  region and writes nothing. It wrote outside the region.
 - `HolderTable`, `Heartbeat`, `FenceClock` and `Epochs` raise
   `IndexError` for a slot past the capacity, naming the slot and the
   capacity, before the call reaches the table. The binding handed such a
@@ -1547,6 +1565,8 @@ and earlier list their changes by kind alone.
 
 #### Fixed
 
+- `SubEtha.FrameRegion`'s `WriteBlock` fails with an argument error for a
+  block past the region and writes nothing. It wrote outside the region.
 - `SubEtha.HolderTable`, `SubEtha.Heartbeat`, `SubEtha.FenceClock` and
   `SubEtha.Epochs` fail with an argument error for a slot past the
   capacity, naming the slot and the capacity, before the call reaches the

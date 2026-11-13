@@ -2598,18 +2598,24 @@ impl FrameRegion {
         self.fits(&payload)?;
         match self.inner.alloc() {
             Some(index) => {
-                self.inner.write_block(index, &payload);
+                if !self.inner.write_block(index, &payload) {
+                    self.inner.free(index);
+                    return Err(arg_err("the payload is longer than a block"));
+                }
                 Ok(Some(index))
             }
             None => Ok(None),
         }
     }
 
-    /// Writes `payload` into block `index`.
+    /// Writes `payload` into block `index`; a block past the region is
+    /// refused with nothing written.
     pub fn write_block(&self, index: u32, payload: PsObject) -> PsResult<()> {
         let payload = bytes(&payload)?;
         self.fits(&payload)?;
-        self.inner.write_block(index, &payload);
+        if !self.inner.write_block(index, &payload) {
+            return Err(arg_err(format!("block {index} is past the {} the region carries", self.inner.block_count())));
+        }
         Ok(())
     }
 
