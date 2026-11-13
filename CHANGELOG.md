@@ -978,6 +978,13 @@ and earlier list their changes by kind alone.
   Two peers sharing a port then collided. Each draw now also mixes a
   per-process draw count, so ids drawn in one process differ, and the
   stream multiplexer draws its ids the same way.
+- Reliable-UDP senders built at once in one process could draw the same
+  session epoch on such a host, and a multi-peer receiver then gave the
+  two of them one window between them, so one sender's stream never
+  arrived. Each epoch now also carries a per-process draw count, so
+  senders of one process draw different epochs even when the clocks
+  repeat a reading; an epoch is still drawn fresh at each start and is
+  never zero.
 - `FrameRegion::write_block` and `read_block_into` wrote and read outside
   the region, from safe code, when given a block index past it.
   `write_block` now refuses an index past the region or a payload longer

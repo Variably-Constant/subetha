@@ -4736,6 +4736,7 @@ mod tests {
 
         let live = recv.live_sessions().len();
         let (admitted, unanswered) = recv.session_adoption_counts();
+        let armed = recv.session_challenges_armed();
         for s in 0..SENDERS {
             let mine: Vec<u64> =
                 got.iter().filter(|v| (*v >> 56) == s).map(|v| v & 0x00FF_FFFF_FFFF_FFFF).collect();
@@ -4743,7 +4744,7 @@ mod tests {
                 mine,
                 (0..PER).collect::<Vec<_>>(),
                 "sender {s} of {SENDERS} did not deliver ({live} windows live, \
-                 {admitted} admitted, {unanswered} challenges unanswered)",
+                 {admitted} admitted, {armed} challenges armed, {unanswered} unanswered)",
             );
         }
         assert_eq!(

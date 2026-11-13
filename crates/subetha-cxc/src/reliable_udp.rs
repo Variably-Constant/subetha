@@ -179,13 +179,15 @@ impl PendingBlock {
     }
 }
 
-/// A non-zero session epoch, distinct across restarts of this sender.
+/// A non-zero session epoch, distinct across restarts of this sender and
+/// across encoders built in one process.
 ///
-/// Mixes the invariant-TSC read with the wall clock and the pid. The TSC
-/// separates encoders built in the same instant, which a wall clock at
-/// tens of milliseconds of granularity cannot; the wall clock separates
-/// encoders built at the same point after different boots, which the TSC
-/// cannot, restarting near zero.
+/// Mixes the invariant-TSC read (the monotonic clock where there is none)
+/// with the wall clock and the pid, then adds a per-process draw count, so
+/// two encoders whose clock readings match still differ. The TSC separates
+/// encoders built in the same instant; the wall clock separates encoders
+/// built at the same point after different boots, the TSC restarting near
+/// zero.
 fn derive_epoch() -> u32 {
     // Not `default_stamp_kind`: its SharedCounter arm reads as 0 through
     // `stamp_now`, being a ring ordering atom rather than a clock.
@@ -199,11 +201,22 @@ fn derive_epoch() -> u32 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let mut x = tsc ^ wall.rotate_left(32) ^ ((std::process::id() as u64) << 16);
+    static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let draw = DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    mix_epoch(tsc, wall, std::process::id(), draw)
+}
+
+/// The epoch [`derive_epoch`] gives one draw's readings. The mixed readings
+/// keep 31 bits, the draw count times an odd constant is added modulo 2^31,
+/// and the low bit is set: an odd epoch is never zero, as the wire
+/// specification requires, and draws whose readings match differ for 2^31
+/// draws.
+fn mix_epoch(stamp: u64, wall: u64, pid: u32, draw: u64) -> u32 {
+    let mut x = stamp ^ wall.rotate_left(32) ^ ((pid as u64) << 16);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    // Never zero, as the wire specification requires of a session epoch.
-    ((x ^ (x >> 31)) as u32) | 1
+    let mixed = ((x ^ (x >> 31)) as u32) >> 1;
+    (mixed.wrapping_add((draw as u32).wrapping_mul(0x9e37_79b9)) << 1) | 1
 }
 
 /// Sender side: groups items into FEC-protected blocks and serves
@@ -1666,6 +1679,28 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Epochs drawn back to back in one process differ and are odd, so
+    /// encoders built at once each get their own receiver window, however
+    /// coarse this host's clocks are.
+    #[test]
+    fn epochs_drawn_in_a_tight_loop_are_distinct_and_odd() {
+        let epochs: std::collections::BTreeSet<u32> = (0..1000).map(|_| derive_epoch()).collect();
+        assert_eq!(epochs.len(), 1000, "only {} distinct epochs in 1000 draws", epochs.len());
+        assert!(epochs.iter().all(|e| e & 1 == 1), "every epoch is odd, so never zero");
+    }
+
+    /// Draws whose clock readings all match, as on a virtual machine whose
+    /// clocks return one reading to back-to-back calls, still give distinct
+    /// odd epochs: the draw count alone separates them.
+    #[test]
+    fn draws_with_matching_clock_readings_give_distinct_epochs() {
+        let epochs: std::collections::BTreeSet<u32> = (0..100_000u64)
+            .map(|draw| mix_epoch(0x1234_5678_9abc, 1_700_000_000_000_000_000, 4242, draw))
+            .collect();
+        assert_eq!(epochs.len(), 100_000, "only {} distinct epochs in 100000 draws", epochs.len());
+        assert!(epochs.iter().all(|e| e & 1 == 1), "every epoch is odd, so never zero");
+    }
 
     /// The RS data type has a row in the specification's packet-type table.
     #[test]
