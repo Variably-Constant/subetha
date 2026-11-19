@@ -1,15 +1,10 @@
-# The release gate's Linux leg, run when a ci-gate/ branch is pushed, or on
-# demand: `cargo run -p xtask -- gate` and the C ABI packaging gate once, and
-# beside them eight copies of subetha-cxc's tests, each run round after
-# round under a time limit, so a hang shows as a round that timed out
-# rather than as a job that stalls.
-#
-# The toolchain is pinned to the one the Windows gate host runs, so clippy
-# answers the same lints on both. The wire-locale feature builds libxdp
-# and libbpf from source, which takes libelf and the multilib headers; the
-# image carries clang, cmake and pkg-config. The gate's every-feature
-# builds share one target directory, so the image's unused SDKs are
-# removed first to leave it room.
+# The release gate's Linux leg, started by a push to a ci-gate/ branch or by
+# hand: xtask's release gate and C ABI packaging gate once, and sixteen
+# copies of subetha-cxc's tests at ten rounds each, a round ending at 30
+# minutes so a hang shows as a timed-out round. The toolchain is the Windows
+# gate host's; libelf-dev and gcc-multilib are for wire-locale's libxdp
+# build, and the image's unused SDKs are removed to leave the gate's builds
+# room on disk.
 
 name: linux gate
 
@@ -67,11 +62,11 @@ jobs:
   rounds:
     name: subetha-cxc tests, copy ${{ matrix.copy }}
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4, 5, 6, 7, 8]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@v4
 
@@ -81,7 +76,7 @@ jobs:
       - name: Build
         run: cargo test -p subetha-cxc --lib --tests --no-run
 
-      # Five rounds of every unit and integration test, 30 minutes each at
+      # Ten rounds of every unit and integration test, 30 minutes each at
       # most. The vsock loopback needs a VM host on the other end and is
       # left out. A round that runs out of time is a hang: its log names
       # every test libtest saw running for over a minute.
@@ -89,7 +84,7 @@ jobs:
         run: |
           set +e
           failed=0
-          for round in 1 2 3 4 5; do
+          for round in 1 2 3 4 5 6 7 8 9 10; do
             log="round_$round.log"
             timeout 1800 cargo test -p subetha-cxc --lib --tests --no-fail-fast -- \
               --skip locale_vsock::tests::host_vm_loopback_round_trip > "$log" 2>&1
@@ -107,7 +102,7 @@ jobs:
               grep -E '\.\.\. FAILED|panicked at' "$log" | head -n 40
             fi
           done
-          echo "$failed of 5 rounds failed"
+          echo "$failed of 10 rounds failed"
           [ "$failed" -eq 0 ]
 
       - uses: actions/upload-artifact@v4
