@@ -727,6 +727,11 @@ and earlier list their changes by kind alone.
 
 #### Added
 
+- `wait_active::turn_off_wait_calibration` turns wait calibration off for
+  the calling process, as `SUBETHA_WAIT_CALIBRATION=off` does, without
+  touching the environment: a short-lived process that waits once keeps
+  the fixed wait ladder and starts no calibration thread, while its peers
+  keep their own setting.
 - `Marshal::marshal_prefix` writes the first bytes of an encoding, without
   building the rest for an array or a pair, and
   `subetha_core::marshal::encoded_prefix` gives the first 4 as a `u32`, which

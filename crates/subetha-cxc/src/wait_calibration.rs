@@ -1845,7 +1845,8 @@ pub fn plan_for(park: ParkKind) -> Option<Plan> {
 /// Where calibration stands in this process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
-    /// `SUBETHA_WAIT_CALIBRATION=off`.
+    /// `SUBETHA_WAIT_CALIBRATION=off`, or
+    /// [`turn_off_wait_calibration`](crate::wait_active::turn_off_wait_calibration).
     Off,
     /// No wait has started it, or its thread is starting.
     NotStarted,

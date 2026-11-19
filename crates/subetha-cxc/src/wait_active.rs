@@ -125,9 +125,21 @@ fn detected_family() -> Option<MonitorFamily> {
     })
 }
 
+/// Set by [`turn_off_wait_calibration`].
+static CALIBRATION_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn wait calibration off for this process, as
+/// `SUBETHA_WAIT_CALIBRATION=off` does, without touching the environment:
+/// every wait keeps the fixed ladder and no calibration thread starts.
+/// Call it before the first wait; a calibration already started runs on.
+/// Other processes keep their own setting.
+pub fn turn_off_wait_calibration() {
+    CALIBRATION_OFF.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Whether this process calibrates its waits.
 pub(crate) fn calibration_enabled() -> bool {
-    settings().calibration
+    settings().calibration && !CALIBRATION_OFF.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Where a plan in force came from.
